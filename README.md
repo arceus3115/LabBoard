@@ -107,9 +107,9 @@ This configures `git config core.hooksPath .githooks` and verifies your local to
 
 | Hook | Scope | Checks Executed |
 | :--- | :--- | :--- |
-| **`pre-commit`** | Staged files | File/syntax/secret/raw-lab-data guardrails (`check-files.py`), shell + Python (`ruff`) + JS/TS (`eslint`/`tsc`) lint & format checks (`check-lint.sh`), automated tests (`check-tests.sh`), and dependency vulnerability scans when manifests change (`check-vulns.sh`). |
-| **`pre-push`** | Full repository | Full-repo run of all file hygiene, linting, formatting, test suites, and dependency vulnerability audits (`npm audit --audit-level=high`, `pip-audit`). |
-| **GitHub Actions CI** | Every push & PR to `main` | Runs `scripts/hygiene/run-all.sh --all --strict` (strict mode fails if vulnerability registries cannot be queried). |
+| **`pre-commit`** | Staged files | Dedicated secrets protection scanning exact staged Git blobs (`check-secrets.sh` / `check-secrets.py` + optional `gitleaks` via `.gitleaks.toml`), file/syntax/raw-lab-data guardrails (`check-files.py`), shell + Python (`ruff`) + JS/TS (`eslint`/`tsc`) lint & format checks (`check-lint.sh`), automated tests (`check-tests.sh`), and dependency vulnerability scans when manifests change (`check-vulns.sh`). |
+| **`pre-push`** | Full repository | Full-repo run of secrets protection, file hygiene, linting, formatting, test suites, and dependency vulnerability audits (`npm audit --audit-level=high`, `pip-audit`). |
+| **GitHub Actions CI** | Every push & PR to `main` | Runs Gitleaks plus `scripts/hygiene/run-all.sh --all --strict` (strict mode fails if vulnerability registries cannot be queried). |
 
 ### 3. Running Checks Manually
 
@@ -124,9 +124,10 @@ bash scripts/hygiene/run-all.sh --all
 bash scripts/hygiene/run-all.sh --all --strict
 ```
 
-### Privacy Guardrail in Git
+### Secrets & Lab-Data Privacy Guardrails in Git
 
-To protect unpublished scientific data, the file hygiene hook automatically blocks committing raw binary/spreadsheet data formats (`.xlsx`, `.xls`, `.parquet`, `.fcs`, `.raw`) outside `tests/fixtures/` and `examples/`, blocks `.env` / private keys / hardcoded tokens, and ignores `local-data/` in `.gitignore`.
+- **Dedicated Secrets Protection (`check-secrets.sh` / `check-secrets.py`):** Runs first on every commit against exact staged Git blobs (`git show :<path>`), blocking `.env*`/private-key/service-account files, provider tokens (AWS, GitHub, OpenAI, Anthropic, Google, Slack, Stripe, PyPI, npm, Hugging Face, JWTs, DB URIs with passwords), and high-entropy secret assignments while redacting findings in output. Install optional [`gitleaks`](https://github.com/gitleaks/gitleaks) (`brew install gitleaks`) to automatically layer Gitleaks (`.gitleaks.toml`) on top.
+- **Lab Data Guardrail (`check-files.py`):** Blocks committing raw binary/spreadsheet data formats (`.xlsx`, `.xls`, `.parquet`, `.fcs`, `.raw`) outside `tests/fixtures/` and `examples/`, and ignores `local-data/` in `.gitignore`.
 
 ---
 

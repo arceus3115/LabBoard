@@ -32,5 +32,10 @@ jobs:
             npm ci
           fi
 
-      - name: Run full hygiene, lint, test, and strict vulnerability suite
+      - name: Run Gitleaks secrets scan
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Run full hygiene, secrets, lint, test, and strict vulnerability suite
         run: bash scripts/hygiene/run-all.sh --all --strict

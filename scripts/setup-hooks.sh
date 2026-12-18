@@ -17,7 +17,7 @@ for tool in git python3 ruff pytest node npm; do
     printf "  [missing] %s\n" "$tool"
   fi
 done
-for tool in uv pip-audit shellcheck; do
+for tool in gitleaks uv pip-audit shellcheck; do
   if command -v "$tool" >/dev/null 2>&1; then
     printf "  [ok]      %s (%s) [optional]\n" "$tool" "$(command -v "$tool")"
   else

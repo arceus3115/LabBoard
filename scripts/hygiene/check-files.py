@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Repository file, syntax, secret, and lab-data hygiene checks for LabBoard."""
+"""Repository file, syntax, and lab-data hygiene checks for LabBoard."""
 
 from __future__ import annotations
 
@@ -13,24 +13,6 @@ import tomllib
 from pathlib import Path
 
 MAX_FILE_SIZE_BYTES = 2 * 1024 * 1024  # 2 MiB
-
-BLOCKED_FILENAMES = {
-    ".env",
-    ".env.local",
-    ".env.development",
-    ".env.production",
-    ".env.test",
-    "id_rsa",
-    "id_dsa",
-    "id_ed25519",
-}
-
-BLOCKED_EXTENSIONS = {
-    ".pem",
-    ".key",
-    ".p12",
-    ".pfx",
-}
 
 # Raw lab data extensions blocked outside explicit synthetic fixture directories
 RESTRICTED_DATA_EXTENSIONS = {
@@ -66,26 +48,6 @@ BINARY_EXTENSIONS = {
     ".ttf",
     ".eot",
 }
-
-SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
-    (
-        "Private key block",
-        re.compile(r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----"),
-    ),
-    ("AWS Access Key ID", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
-    (
-        "GitHub personal/OAuth token",
-        re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9_]{36,}|github_pat_[A-Za-z0-9_]{22,})\b"),
-    ),
-    ("Slack token", re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b")),
-    ("Google API key", re.compile(r"\bAIza[0-9A-Za-z\-_]{35}\b")),
-    (
-        "Hardcoded secret/token assignment",
-        re.compile(
-            r"""(?i)\b(?:api_key|apikey|secret_key|access_token|auth_token|private_key)\s*[:=]\s*['"][A-Za-z0-9_\-/+=]{24,}['"]"""
-        ),
-    ),
-]
 
 CONFLICT_START_RE = re.compile(r"^(?:<{7} |>{7} |\|{7} )", re.MULTILINE)
 CONFLICT_MID_RE = re.compile(r"^={7}$", re.MULTILINE)
@@ -126,24 +88,17 @@ def is_binary_file(path: Path, raw: bytes) -> bool:
 def check_file(rel_path: str, repo_root: Path) -> list[str]:
     errors: list[str] = []
     full_path = repo_root / rel_path
-    name = full_path.name
     suffix = full_path.suffix.lower()
     posix_rel = rel_path.replace(os.sep, "/")
 
-    # 1. Blocked secret/env filenames and extensions
-    if name in BLOCKED_FILENAMES or (name.startswith(".env.") and name != ".env.example"):
-        errors.append(f"{posix_rel}: blocked environment/key file (must not be committed)")
-    if suffix in BLOCKED_EXTENSIONS:
-        errors.append(f"{posix_rel}: blocked key/certificate extension '{suffix}'")
-
-    # 2. Lab data privacy guard
+    # 1. Lab data privacy guard
     if suffix in RESTRICTED_DATA_EXTENSIONS and not posix_rel.startswith(ALLOWED_DATA_PREFIXES):
         errors.append(
             f"{posix_rel}: raw lab data files ({suffix}) are only allowed under "
             f"{', '.join(ALLOWED_DATA_PREFIXES)} (synthetic fixtures only)"
         )
 
-    # 3. File size check
+    # 2. File size check
     size = full_path.stat().st_size
     if size > MAX_FILE_SIZE_BYTES:
         mb = size / (1024 * 1024)
@@ -162,28 +117,19 @@ def check_file(rel_path: str, repo_root: Path) -> list[str]:
         errors.append(f"{posix_rel}: not valid UTF-8 ({exc})")
         return errors
 
-    # 4. Line ending & final newline checks
+    # 3. Line ending & final newline checks
     if "\r\n" in text:
         errors.append(f"{posix_rel}: contains CRLF line endings (expected LF)")
     if text and not text.endswith("\n"):
         errors.append(f"{posix_rel}: missing trailing newline at end of file")
 
-    # 5. Merge conflict markers
+    # 4. Merge conflict markers
     if CONFLICT_START_RE.search(text):
         errors.append(f"{posix_rel}: contains unresolved git merge conflict markers")
     elif CONFLICT_MID_RE.search(text) and ("<<<<<<<" in text or ">>>>>>>" in text):
         errors.append(f"{posix_rel}: contains unresolved git merge conflict markers")
 
-    # 6. Secret pattern scanning (skip this checker script itself)
-    if posix_rel != "scripts/hygiene/check-files.py":
-        for line_no, line in enumerate(text.splitlines(), start=1):
-            if "hygiene: allow-secret" in line:
-                continue
-            for label, pattern in SECRET_PATTERNS:
-                if pattern.search(line):
-                    errors.append(f"{posix_rel}:{line_no}: potential secret detected ({label})")
-
-    # 7. Structured config syntax checks
+    # 5. Structured config syntax checks
     if suffix == ".json":
         try:
             json.loads(text)

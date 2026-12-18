@@ -21,6 +21,11 @@ cd "$REPO_ROOT"
 
 echo "=== LabBoard Codebase Hygiene ($MODE${STRICT_FLAG:+ $STRICT_FLAG}) ==="
 
+if [[ -n "$STRICT_FLAG" ]]; then
+  bash scripts/hygiene/check-secrets.sh "$MODE" "$STRICT_FLAG"
+else
+  bash scripts/hygiene/check-secrets.sh "$MODE"
+fi
 python3 scripts/hygiene/check-files.py "$MODE"
 bash scripts/hygiene/check-lint.sh "$MODE"
 bash scripts/hygiene/check-tests.sh

@@ -1,0 +1,16 @@
+title = "LabBoard Gitleaks Configuration"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Global allowlist for LabBoard scanner definitions and synthetic test files"
+paths = [
+    '''^scripts/hygiene/check-secrets\.py$''',
+]
+stopwords = [
+    "hygiene: allow-secret",
+    "gitleaks:allow",
+    "EXAMPLE",
+    "PLACEHOLDER",
+]
