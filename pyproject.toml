@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "labboard-fabric"
+version = "0.1.0"
+description = "Data-agnostic scientific dataset ingestion and Schema-on-Read SQLite catalog for LabBoard"
+requires-python = ">=3.12"
+dependencies = [
+    "pydantic>=2.0",
+    "numpy>=2.0",
+    "openpyxl>=3.1",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
