@@ -16,15 +16,15 @@ Consider a representative neuroimaging study that combines three local files:
 
 | Source File | Format | Characteristics & Structural Differences |
 | :--- | :--- | :--- |
-| **Siemens 3T MRI Export** (`siemens_mri.csv`) | Flat CSV | Header-embedded units (`TR (ms)`, `Hippocampus_Vol [mm3]`), uppercase vendor identifiers (`SubjectID`), and Siemens-only sequence attributes. |
-| **GE 3T MRI Export + Sidecar** (`ge_mri.json`, `ge_mri_sidecar.json`) | Semi-structured JSON + BIDS sidecar | Nested JSON acquisition objects (`acq.tr`, `acq.te`), lowercase field names (`subj_id`, `hipp_volume`), GE-exclusive attributes, and units/descriptions stored outside the table in a JSON sidecar. |
-| **Clinical Cohort Workbook** (`clinical_cohort.xlsx`) | Multi-sheet XLSX | Separate worksheets for demographics and clinical outcomes, leading-zero IDs (`"0042"`), numeric zeros alongside blank/`NA` entries, and differing key prefixes (`sub-0042` vs. `0042`). |
+| **Siemens 3T MRI Export** (`siemens_mri.csv`) | Flat CSV | Header-embedded units (`TR (ms)`, `hippocampus_vol [mm3]`), leading-zero subject IDs (`subject_id` like `"0042"`), numeric zeros alongside `NA`, and Siemens-only fields (`qc_passed`, `notes`). |
+| **GE 3T MRI Export + Sidecar** (`ge_mri.json`, `ge_mri_sidecar.json`) | Semi-structured JSON + BIDS sidecar | Nested JSON acquisition objects (`acq.tr`, `acq.te`), prefixed subject codes (`subject_code` like `"SUB-0042"`), `hippocampal_volume`, nested array flags (`qc_flags`), and units/descriptions stored outside the table in a JSON sidecar (`acq.tr` in `s`, `hippocampal_volume` in `mm³`). |
+| **Clinical Cohort Workbook** (`clinical_cohort.xlsx`) | Multi-sheet XLSX | Separate worksheets for demographics and longitudinal biomarkers, leading-zero participant IDs (`participant_id`), and `1:1` vs. `1:N` entity cardinalities against scan records. |
 | **Auxiliary Sensor Export** (`sensor_edge_cases.tsv`) | Tab-delimited TSV | Mixed numeric values and censored tokens (`"<LOD"`), explicit zero readings, and headers containing slashes, spaces, brackets, and `%`. |
 
 These files diverge along **four independent axes**:
 
 1. **Differing attribute sets:** Each machine emits exclusive calibration, hardware, or protocol columns that have no counterpart on another instrument.
-2. **Naming conventions:** Equivalent physical measurements appear under different identifiers (`TR (ms)` vs. `acq.tr`, `SubjectID` vs. `subj_id`).
+2. **Naming conventions:** Equivalent physical measurements appear under different identifiers (`TR (ms)` vs. `acq.tr`, `subject_id` vs. `subject_code` vs. `participant_id`).
 3. **Unit placement and scale:** Units may live inside column headers (`(ms)`, `[mm3]`), inside external JSON sidecars (`Units`), or remain unspecified. Two instruments can even report the same physical quantity in incompatible units (`ms` vs. `s`, `mV` vs. `AU`).
 4. **Entity key formatting and cardinality:** Joining imaging outputs with clinical metadata must reconcile key format drift while distinguishing valid `1:1` or `N:1` lookups from destructive `M:N` fan-out.
 
@@ -40,7 +40,7 @@ LabBoard adopts a strict separation between **data engineering infrastructure** 
 
 ### What LabBoard Never Does
 
-- **Never silently merge attributes:** Two columns with similar names (`Hippocampus_Vol` and `hipp_volume`) stay separate until a researcher explicitly approves an alignment specification.
+- **Never silently merge attributes:** Two columns with similar names (`hippocampus_vol [mm3]` and `hippocampal_volume`) stay separate until a researcher explicitly approves an alignment specification.
 - **Never silently convert units:** Unit mismatches (`ms` vs. `s`, `AU` vs. `mV`) halt automatic alignment with a structured `UnitConflictError` instead of applying hidden scaling factors.
 - **Never silently drop machine-exclusive fields:** Vertical alignments retain unmapped machine-specific columns by default (`include_unmapped_attributes=True`) so hardware covariates remain inspectable.
 - **Never invent domain equivalence:** Heuristic similarity scores and key-overlap suggestions are strictly advisory candidates, never automatic ground truth.

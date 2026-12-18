@@ -57,21 +57,25 @@ from labboard_fabric import (
     FabricWorkspace,
 )
 
-with FabricWorkspace() as ws:
+with FabricWorkspace(":memory:") as ws:
     # 1. Ingest heterogeneous multi-machine files into immutable raw SQLite tables
-    siemens = ws.register_file("tests/fixtures/siemens_mri.csv", name="siemens_mri")[0]
-    ge = ws.register_file(
+    (siemens,) = ws.add_dataset("tests/fixtures/siemens_mri.csv", name="siemens_mri")
+    (ge,) = ws.add_dataset(
         "tests/fixtures/ge_mri.json",
         name="ge_mri",
         sidecar_path="tests/fixtures/ge_mri_sidecar.json",
-    )[0]
-    cohort = ws.register_file("tests/fixtures/clinical_cohort.xlsx", name="clinical_cohort")[0]
+    )
+    (demographics,) = ws.add_dataset(
+        "tests/fixtures/clinical_cohort.xlsx",
+        name="clinical_demographics",
+    )
 
     # 2. Review advisory candidate alignments across scanners (read-only suggestions)
-    candidates = ws.suggest_alignments(siemens.dataset_id, ge.dataset_id)
+    candidates = ws.suggest_attribute_alignments([siemens.dataset_id, ge.dataset_id])
 
     # 3. Materialize an explicit vertical alignment (UNION ALL; preserves exclusive columns)
-    aligned = ws.align_datasets(
+    # Note: aligning TR (ms) with acq.tr (s) raises UnitConflictError unless overridden.
+    aligned = ws.create_aligned_view(
         AlignmentSpec(
             view_id="all_mri_scans",
             title="Combined 3T MRI Scans (Siemens + GE)",
@@ -79,26 +83,29 @@ with FabricWorkspace() as ws:
             aligned_attributes=(
                 AttributeAlignmentItem(
                     concept_name="subject_id",
-                    sources={siemens.dataset_id: "SubjectID", ge.dataset_id: "subj_id"},
+                    sources={siemens.dataset_id: "subject_id", ge.dataset_id: "subject_code"},
                 ),
                 AttributeAlignmentItem(
-                    concept_name="tr_ms",
-                    sources={siemens.dataset_id: "TR (ms)", ge.dataset_id: "acq.tr"},
+                    concept_name="hippocampal_volume",
+                    sources={
+                        siemens.dataset_id: "hippocampus_vol [mm3]",
+                        ge.dataset_id: "hippocampal_volume",
+                    },
                 ),
             ),
             include_unmapped_attributes=True,
         )
     )
 
-    # 4. Link clinical cohort horizontally with cardinality diagnostics & M:N fan-out guard
-    linked = ws.link_entities(
+    # 4. Link clinical demographics horizontally with cardinality diagnostics & M:N guard
+    linked = ws.create_linked_view(
         EntityLinkSpec(
             view_id="mri_with_clinical",
-            title="3T MRI Scans + Clinical Cohort",
+            title="3T MRI Scans + Clinical Demographics",
             left_id=aligned.target_id,
-            right_id=cohort.dataset_id,
+            right_id=demographics.dataset_id,
             left_keys=("subject_id",),
-            right_keys=("Subject_ID",),
+            right_keys=("participant_id",),
             join_type="left",
             normalize_keys=True,
             right_prefix="clinical_",
@@ -107,10 +114,11 @@ with FabricWorkspace() as ws:
     )
 
     # 5. Inspect uniform dashboard-readiness metadata and query organized rows
-    print("Measures:", [attr.column_name for attr in linked.measures])
-    print("Coverage:", linked.attribute_coverage)
-    print("Link cardinality:", linked.link_diagnostics.cardinality)
-    rows = ws.fetch_rows(linked.target_id, limit=5)
+    descriptor = ws.describe_for_dashboard(linked.target_id)
+    print("Measures:", [attr.column_name for attr in descriptor.measures])
+    print("Coverage:", descriptor.attribute_coverage)
+    print("Link cardinality:", descriptor.link_diagnostics.cardinality)
+    rows = ws.query_rows(linked.target_id, limit=5)
 ```
 
 ---

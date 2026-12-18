@@ -71,7 +71,8 @@ flowchart TB
 | `models.py` | Shared | Frozen Pydantic v2 models for profiles, datasets, alignment/link specs, suggestions, diagnostics, and `OrganizedViewDescriptor`. |
 | `ingest.py` | Layer 1 | Format-specific ingestion (`CSV`, `TSV`, `XLSX`, `JSON`/`JSONL`), BIDS sidecar loading, header unit hint extraction, and cell-safety rules. |
 | `catalog.py` | Layer 2 | `FabricCatalog` SQLite lifecycle, `quote_ident`, immutable `raw__*` materialization, NumPy profiling, `DashboardRole` assignment, and view registration. |
-| `organize.py` / `workspace.py` | Layer 3 | Candidate alignment/link suggestion, vertical `UNION ALL` views, horizontal `JOIN` views with `LinkDiagnostics`, and the high-level `FabricWorkspace` API. |
+| `organize.py` | Layer 3 | Advisory suggestion functions (`suggest_attribute_alignments`, `suggest_entity_links`), non-destructive SQL views (`create_aligned_view`, `preview_entity_link`, `create_linked_view`), and `describe_for_dashboard`. |
+| `workspace.py` | Layer 3 | Ergonomic `FabricWorkspace` facade (`add_dataset`, `create_aligned_view`, `create_linked_view`, `describe_for_dashboard`, `query_rows`). |
 
 ---
 
@@ -153,14 +154,14 @@ Layer 3 lets researchers organize multiple heterogeneous datasets into unified, 
 
 Before building views, the fabric can inspect the catalog and propose ranked candidates:
 
-- **Vertical Alignment Suggestions (`AlignmentCandidateSuggestion`):** Compares attributes across datasets by normalized name similarity, logical type compatibility, and unit compatibility. Emits `similarity_score`, `unit_compatible`, `suggested_concept_name`, and human-readable `rationale`.
-- **Horizontal Entity Link Suggestions (`LinkCandidateSuggestion`):** Compares identifier and candidate-key columns across datasets or views using exact and normalized key overlap (`exact_overlap_ratio`, `normalized_overlap_ratio`, `requires_normalization`, `estimated_cardinality`, and `rationale`).
+- **Vertical Alignment Suggestions (`suggest_attribute_alignments` -> `AlignmentCandidateSuggestion`):** Compares attributes across datasets by normalized name similarity, logical type compatibility, and unit compatibility. Emits `similarity_score`, `unit_compatible`, `suggested_concept_name`, and human-readable `rationale`.
+- **Horizontal Entity Link Suggestions (`suggest_entity_links` -> `LinkCandidateSuggestion`):** Compares identifier and candidate-key columns across datasets or views using exact and normalized key overlap (`exact_overlap_ratio`, `normalized_overlap_ratio`, `requires_normalization`, `estimated_cardinality`, and `rationale`).
 
 Suggestions are strictly read-only recommendations. No alignment or join activates until the researcher supplies an explicit spec.
 
 ### 5.2 Vertical Attribute Alignment (`AlignmentSpec`)
 
-Vertical alignment stacks records from multiple machines or batches (e.g., Siemens 3T CSV + GE 3T JSON) into a single SQLite `VIEW` using `UNION ALL`:
+Vertical alignment (`create_aligned_view`) stacks records from multiple machines or batches (e.g., Siemens 3T CSV + GE 3T JSON) into a single SQLite `VIEW` (`view__<view_id>`) using `UNION ALL`:
 
 ```python
 AlignmentSpec(
@@ -170,11 +171,11 @@ AlignmentSpec(
     aligned_attributes=(
         AttributeAlignmentItem(
             concept_name="subject_id",
-            sources={"siemens_mri": "SubjectID", "ge_mri": "subj_id"},
+            sources={"siemens_mri": "subject_id", "ge_mri": "subject_code"},
         ),
         AttributeAlignmentItem(
-            concept_name="tr_ms",
-            sources={"siemens_mri": "TR (ms)", "ge_mri": "acq.tr"},
+            concept_name="hippocampal_volume",
+            sources={"siemens_mri": "hippocampus_vol [mm3]", "ge_mri": "hippocampal_volume"},
         ),
     ),
     include_unmapped_attributes=True,
@@ -183,23 +184,23 @@ AlignmentSpec(
 
 **Built-in Safeguards:**
 
-1. **Unit-Conflict Gating:** Before creating the view, the organizer compares normalized unit hints across all source columns in each `AttributeAlignmentItem`. Any incompatible unit pair (e.g., `ms` vs. `s`) raises `UnitConflictError` unless the researcher explicitly sets `allow_unit_mismatch=True` (which records a visible warning on the view descriptor).
-2. **Machine-Exclusive Attribute Preservation:** With `include_unmapped_attributes=True` (the default), columns exclusive to Siemens or GE remain in the aligned view (projected as `NULL` for rows from datasets lacking that column) rather than being dropped.
-3. **Provenance Preservation:** Every stacked row retains `_lb_dataset_id` and `_lb_source_row`, making source-machine stratification trivial in dashboards.
+1. **Unit-Conflict Gating:** Before creating the view, the organizer compares normalized unit hints across all source columns in each `AttributeAlignmentItem`. Any incompatible unit pair (e.g., `TR (ms)` vs. `acq.tr` in `s`) raises `UnitConflictError` unless the researcher explicitly sets `allow_unit_mismatch=True` (which preserves raw values without conversion and records a visible warning on the view descriptor).
+2. **Machine-Exclusive Attribute Preservation:** With `include_unmapped_attributes=True` (the default), columns exclusive to Siemens or GE remain in the aligned view (projected as `NULL` for rows from datasets lacking that column, and disambiguated as `<dataset_name>__<column_name>` on name collisions) rather than being dropped.
+3. **Provenance Preservation:** Every stacked row retains `_lb_dataset_id`, `_lb_dataset_name`, and `_lb_source_row`, making source-machine stratification trivial in dashboards.
 4. **Attribute Coverage Matrix (`attribute_coverage`):** Computes exact per-attribute, per-dataset non-null coverage ratios (`dict[column_name, dict[dataset_id, float]]`) so dashboards display which machines supply which fields.
 
 ### 5.3 Horizontal Entity Linking (`EntityLinkSpec`)
 
-Horizontal linking attaches attributes from a right relation (e.g., clinical cohort XLSX) onto a left dataset or aligned view (e.g., `all_mri_scans`) via a non-destructive SQL `VIEW`:
+Horizontal linking (`preview_entity_link` / `create_linked_view`) attaches attributes from a right relation (e.g., clinical cohort XLSX) onto a left dataset or aligned view (e.g., `all_mri_scans`) via a non-destructive SQL `VIEW` (`view__<view_id>`):
 
 ```python
 EntityLinkSpec(
     view_id="mri_with_clinical",
-    title="3T MRI Scans + Clinical Cohort",
+    title="3T MRI Scans + Clinical Demographics",
     left_id="all_mri_scans",
-    right_id="clinical_cohort",
+    right_id="clinical_demographics",
     left_keys=("subject_id",),
-    right_keys=("Subject_ID",),
+    right_keys=("participant_id",),
     join_type="left",
     normalize_keys=True,
     right_prefix="clinical_",
@@ -210,7 +211,7 @@ EntityLinkSpec(
 **Built-in Safeguards:**
 
 1. **Non-Dropping Default (`join_type="left"`):** Unmatched observations from the left relation remain visible by default instead of disappearing silently.
-2. **Explicit Key Normalization (`normalize_keys`):** Normalization (trimming whitespace, case-folding, standardizing separators/prefixes) is opt-in and explicitly recorded in the spec.
+2. **Explicit Key Normalization (`normalize_keys`):** Normalization (`LOWER(TRIM(CAST(... AS TEXT)))`) is opt-in and explicitly recorded in the spec without mutating raw key values.
 3. **Full `LinkDiagnostics` & `M:N` Fan-Out Guard:** Every link computes exact pre-materialization diagnostics:
    - `cardinality`: `"1:1"`, `"N:1"`, `"1:N"`, `"M:N"`, or `"empty"`.
    - Row and key accounting: `left_rows`, `right_rows`, `result_rows`, `left_matched_rows`, `left_unmatched_rows`, `left_coverage_ratio`, `right_distinct_keys`, `right_matched_keys`, `right_unmatched_keys`.
@@ -221,7 +222,7 @@ EntityLinkSpec(
 ### 5.4 Uniform Dashboard-Readiness Contract (`OrganizedViewDescriptor`)
 
 Downstream dashboard components should not care whether a user is visualizing a single raw dataset, a vertically aligned multi-machine view, or a horizontally linked cohort view.
-`FabricWorkspace` exposes every target through one uniform, frozen contract: **`OrganizedViewDescriptor`**.
+`FabricWorkspace.describe_for_dashboard(target_id)` (and `describe_for_dashboard(catalog, target_id)`) exposes every target through one uniform, frozen contract: **`OrganizedViewDescriptor`**, paired with `FabricWorkspace.query_rows(target_id, limit=..., offset=...)` for row reads.
 
 ```mermaid
 flowchart LR
