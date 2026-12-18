@@ -1,42 +1,34 @@
 # LabBoard
 
-**Drop-in assay visibility for any lab, any dataset — 100% local in your browser.**
+**Local-first, data-agnostic ingestion and organization for heterogeneous scientific datasets.**
 
-LabBoard bridges raw scientific instrument exports (`CSV`, `TSV`, `XLSX`, and vendor plate-reader/assay dumps) and repeatable, publication-grade visual dashboards without requiring desktop licenses, Python environment setup, or uploading unpublished data to a cloud server.
+LabBoard bridges heterogeneous laboratory exports (`CSV`, `TSV`, `XLSX`, `JSON`/`JSONL`, and BIDS-style JSON sidecars) and repeatable visibility dashboards without silent data mutations or cloud data egress.
+Its core Python package, **`labboard_fabric`**, stores raw exports immutably in SQLite, profiles every attribute with NumPy, suggests candidate relationships, and builds researcher-approved non-destructive SQL views for downstream analytics and visualization.
 
 ---
 
 ## Core Principles
 
-- **Local-First Privacy (Zero Data Egress):** All parsing, profiling, statistical computation, and plotting run inside the browser via **DuckDB-Wasm** and **Pyodide** (NumPy, SciPy, Pandas). No filenames, headers, raw measurements, or computed results leave the user's device.
-- **Data-Agnostic Fabric Processing:** A 3-tier ingestion pipeline (native Allotrope Simple Model parsing via `allotropy`, heuristic tabular/matrix sniffing, and deterministic recipe replay) normalizes heterogeneous lab files into a single typed, unit-aware, provenance-preserving **Canonical Assay Table (CAT)**.
-- **No Silent Mutations:** Ambiguous headers, variable roles, or unit mismatches (e.g., `Signal (AU)` vs. `Signal (mV)`) halt automatic replacement and prompt explicit review rather than silently coercing or relabeling values.
-- **Repeatable Boards & Peer-Review Reproducibility:** Every configured dashboard saves as a lightweight, data-free **JSON Board Recipe** for instant replay on the next plate or batch, and exports as a clean, standalone **Python script** plus publication-ready figures (`SVG`, `300-DPI PNG`, and `PDF`).
+- **Strict Scientific Boundary:** LabBoard never silently merges attributes across instruments, converts units, drops machine-exclusive columns, or invents domain equivalence. It catalogs raw files, surfaces candidate relationships with transparent rationale, and requires explicit specs before organizing data.
+- **Zero Silent Mutations:** Leading-zero identifiers (`"0042"`) remain `TEXT`, numeric `0` stays distinct from `NULL`, mixed tokens (`"<LOD"`) remain preserved with `coercion_warnings`, and unit conflicts raise `UnitConflictError`.
+- **Non-Destructive Organization:** Layer 1 `raw__<dataset_id>` tables stay immutable with SHA-256 hashes and `_lb_source_row` provenance. Vertical alignments (`UNION ALL`) and horizontal entity links (`LEFT`/`INNER JOIN`) run as non-destructive SQL views with `M:N` fan-out protection (`LinkIntegrityError`).
+- **Local-First Privacy (Zero Data Egress):** All ingestion, profiling, storage, and view queries execute strictly locally on Python 3.12+ (`sqlite3`, `numpy`, `pydantic` v2, `openpyxl`), designed for seamless Pyodide browser portability and future DuckDB/DuckDB-Wasm scaling.
 
 ---
 
-## How LabBoard Works
+## Architecture Overview
 
 ```mermaid
 flowchart LR
-    File["Raw Lab File\n(CSV / TSV / XLSX / Instrument Export)"] --> Fabric["Data-Agnostic Fabric\n(Tier 1: Allotropy | Tier 2: Sniffer | Tier 3: Recipe Replay)"]
-    Fabric --> CAT["Canonical Assay Table (Arrow IPC)\n+ SchemaGraph & Unit Registry"]
-    CAT --> DuckDB["DuckDB-Wasm Worker\n(Profiling & Aggregations)"]
-    CAT --> Pyodide["Pyodide Worker\n(SciPy / NumPy / Pandas)"]
-    DuckDB --> Stages["Multi-Stage Analysis Engine\nStage 1: Direct Views\nStage 2: Summaries & Stats\nStage 3+: Curves, Survival & Models"]
-    Pyodide --> Stages
-    Stages --> UI["Home Dashboard & Named Group Tabs\n(Plotly Interactive Views)"]
-    UI --> Export["Outputs\nJSON Recipe | Python Script | SVG / 300-DPI PNG / PDF"]
+    Files["Heterogeneous Lab Files\n(CSV / TSV / XLSX / JSON + BIDS Sidecars)"] --> L1["Layer 1: Immutable Ingestion\n(SHA-256, _lb_source_row, cell-safety guards)"]
+    L1 --> Raw["Immutable SQLite Tables\n(raw__<dataset_id>)"]
+    Raw --> L2["Layer 2: Schema-on-Read Catalog\n(FabricCatalog + NumPy Profiler + DashboardRole)"]
+    L2 --> Suggest["Advisory Suggestions\n(Alignment & Entity Link Candidates)"]
+    Suggest -. "Researcher approves spec" .-> L3
+    L2 --> L3["Layer 3: Non-Destructive Views\n(AlignmentSpec UNION ALL | EntityLinkSpec JOIN)"]
+    L3 --> Desc["OrganizedViewDescriptor\n(Uniform Dashboard-Readiness Contract)"]
+    Desc --> Dash["Downstream Visibility & Analytics\n(Home Views, Group Tabs, Stages 1-4+ / Pyodide)"]
 ```
-
-### Core User Workflow
-
-1. **Drop Data:** Drag a `CSV`, `TSV`, `XLSX`, or supported instrument file into the browser.
-2. **Confirm Mapping (<= 2 clicks):** Preview original headers, detected units, and suggested independent/dependent/replicate roles.
-3. **Explore Home & Group Tabs:** Home populates with 3–5 eligible views ranked for the confirmed data layout (e.g., plate heatmaps, grouped bar + scatter, strip/box/violin, time series). Create custom **Group Tabs** to pin specific plots and visibility metrics independently of experimental groups in the file.
-4. **Apply Multi-Stage Analyses:** Layer statistical summaries, assumption-checked hypothesis tests, linear regressions, dose-response (4PL/5PL), and survival curves with isolated failure handling.
-5. **Save Recipe & Replay:** Persist the board structure as a JSON recipe (excluding raw rows). Drop next week's plate export and refresh Home and all Group Tabs automatically.
-6. **Export:** Download publication-ready graphics (`SVG`, `300-DPI PNG`, `PDF`) or a reproducible Python script reproducing the exact transforms and statistics offline.
 
 ---
 
@@ -44,10 +36,82 @@ flowchart LR
 
 | Document | Purpose |
 | :--- | :--- |
-| [Data-Agnostic Fabric System Design](docs/DATA_AGNOSTIC_FABRIC_DESIGN.md) | Deep-dive architecture for canonical data modeling, 3-tier ingestion, Arrow IPC runtime handoff, multi-stage statistical fabric, recipe contracts, and reproducibility guarantees. |
+| [AGENTS.md](AGENTS.md) | Concise repository router covering project rules, documentation map, development cycle, and exact check commands. |
+| [Data-Agnostic Fabric Architecture](docs/architecture/data-agnostic-fabric.md) | Three-layer `labboard_fabric` design: immutable ingestion, Schema-on-Read SQLite catalog, vertical/horizontal organization views, `OrganizedViewDescriptor`, and browser evolution. |
+| [Heterogeneous Data Fabric Research](docs/research/heterogeneous-data-fabric.md) | Multi-machine dataset analysis, scientific boundary, standards synthesis (BIDS, Frictionless, Schema-on-Read), and Python vs. Go vs. Rust runtime evaluation. |
 | [Implementation Plan](IMPLEMENTATION_PLAN.md) | Milestone breakdown (`M0`–`M6`), acceptance tests, browser feasibility checks, and pilot release gates. |
-| [Product & Market Exploration](pre-plan.txt) | Problem analysis, target user groups, competitive landscape, and technology selection rationale. |
-| [Core Workflow Notes](ideas.txt) | Original concept notes covering multi-stage processing and group tab visibility. |
+| [Product & Market Exploration](pre-plan.txt) | Problem analysis, target user groups, competitive landscape, and product strategy notes. |
+| [Core Workflow Notes](ideas.txt) | Original concept notes covering multi-stage processing and named group-tab visibility. |
+
+---
+
+## Quickstart (`FabricWorkspace`)
+
+Use `FabricWorkspace` to ingest multi-machine datasets, inspect cataloged attributes, align compatible concepts vertically, link cohort metadata horizontally, and read uniform dashboard descriptors:
+
+```python
+from labboard_fabric import (
+    AlignmentSpec,
+    AttributeAlignmentItem,
+    EntityLinkSpec,
+    FabricWorkspace,
+)
+
+with FabricWorkspace() as ws:
+    # 1. Ingest heterogeneous multi-machine files into immutable raw SQLite tables
+    siemens = ws.register_file("tests/fixtures/siemens_mri.csv", name="siemens_mri")[0]
+    ge = ws.register_file(
+        "tests/fixtures/ge_mri.json",
+        name="ge_mri",
+        sidecar_path="tests/fixtures/ge_mri_sidecar.json",
+    )[0]
+    cohort = ws.register_file("tests/fixtures/clinical_cohort.xlsx", name="clinical_cohort")[0]
+
+    # 2. Review advisory candidate alignments across scanners (read-only suggestions)
+    candidates = ws.suggest_alignments(siemens.dataset_id, ge.dataset_id)
+
+    # 3. Materialize an explicit vertical alignment (UNION ALL; preserves exclusive columns)
+    aligned = ws.align_datasets(
+        AlignmentSpec(
+            view_id="all_mri_scans",
+            title="Combined 3T MRI Scans (Siemens + GE)",
+            dataset_ids=(siemens.dataset_id, ge.dataset_id),
+            aligned_attributes=(
+                AttributeAlignmentItem(
+                    concept_name="subject_id",
+                    sources={siemens.dataset_id: "SubjectID", ge.dataset_id: "subj_id"},
+                ),
+                AttributeAlignmentItem(
+                    concept_name="tr_ms",
+                    sources={siemens.dataset_id: "TR (ms)", ge.dataset_id: "acq.tr"},
+                ),
+            ),
+            include_unmapped_attributes=True,
+        )
+    )
+
+    # 4. Link clinical cohort horizontally with cardinality diagnostics & M:N fan-out guard
+    linked = ws.link_entities(
+        EntityLinkSpec(
+            view_id="mri_with_clinical",
+            title="3T MRI Scans + Clinical Cohort",
+            left_id=aligned.target_id,
+            right_id=cohort.dataset_id,
+            left_keys=("subject_id",),
+            right_keys=("Subject_ID",),
+            join_type="left",
+            normalize_keys=True,
+            right_prefix="clinical_",
+            allow_many_to_many=False,
+        )
+    )
+
+    # 5. Inspect uniform dashboard-readiness metadata and query organized rows
+    print("Measures:", [attr.column_name for attr in linked.measures])
+    print("Coverage:", linked.attribute_coverage)
+    print("Link cardinality:", linked.link_diagnostics.cardinality)
+    rows = ws.fetch_rows(linked.target_id, limit=5)
+```
 
 ---
 
@@ -55,13 +119,14 @@ flowchart LR
 
 | Milestone | Focus | Key Exit Criteria |
 | :--- | :--- | :--- |
-| **M0** | Browser Feasibility | Offline CSV run with zero network egress, DuckDB-Wasm ↔ Pyodide Arrow handoff, `allotropy` & export feasibility benchmarks. |
-| **M1** | Repeat Workflow | 2-click mapping preview, Home + Group Tabs, recipe save/replay, strict unit-conflict gating. |
-| **M2** | Expanded Ingestion | Tier 1 native ASM (`allotropy`), Tier 2 messy CSV/TSV/XLSX & 96/384-well matrix sniffer, Tier 3 replay contract. |
-| **M3** | Dashboards & Recipes | 3–5 ranked Home views, full versioned JSON Recipe schema, multi-layout replay verification. |
-| **M4** | Validated Analyses | Error bars (SD/SEM/95% CI), t-test/ANOVA with assumption checks, linear regression, 4PL/5PL dose-response, Kaplan–Meier. |
+| **Core Fabric** | `labboard_fabric` (Layers 1–3) | Multi-format ingestion (`CSV`/`TSV`/`XLSX`/`JSON` + BIDS sidecars), SQLite + NumPy catalog, vertical alignments, horizontal entity links, and uniform `OrganizedViewDescriptor`. |
+| **M0** | Browser Feasibility | Offline run with zero network egress, DuckDB-Wasm ↔ Pyodide Arrow handoff, `allotropy` and export benchmarks. |
+| **M1** | Repeat Workflow | Two-click mapping preview, Home + Group Tabs, recipe save/replay, strict unit-conflict gating. |
+| **M2** | Expanded Ingestion | Tier 1 native ASM (`allotropy`), Tier 2 messy spreadsheet & 96/384-well matrix un-collapsing, Tier 3 replay contract. |
+| **M3** | Dashboards & Recipes | 3–5 ranked Home views, versioned data-free JSON Recipe schema, multi-layout replay verification. |
+| **M4** | Validated Analyses | Error bars (SD/SEM/95% CI), assumption-checked t-test/ANOVA, OLS regression, 4PL/5PL dose-response, Kaplan–Meier. |
 | **M5** | Reproducibility & Exports | One-click Python script export verified against browser outputs; `SVG`, `PDF`, and `300-DPI PNG` verification. |
-| **M6** | Domain Pilot & Release | 15 bench scientists in one pilot domain (plate-reader exports); zero silent errors or data egress before release. |
+| **M6** | Domain Pilot & Release | 15 bench scientists in one pilot domain; zero silent errors or data egress before release. |
 
 ---
 
@@ -69,29 +134,37 @@ flowchart LR
 
 ```text
 LabBoard/
-├── .github/workflows/ci.yml            # CI mirror of local hygiene, tests, and strict vuln audit
-├── .githooks/                          # Version-controlled Git pre-commit & pre-push hooks
+├── .github/workflows/ci.yml                 # CI mirror of local hygiene, tests, and strict vuln audit
+├── .githooks/                               # Version-controlled Git pre-commit & pre-push hooks
+├── AGENTS.md                                # Repository router, rules, and verification commands
 ├── docs/
-│   └── DATA_AGNOSTIC_FABRIC_DESIGN.md  # System design for data-agnostic fabric processing
+│   ├── architecture/
+│   │   └── data-agnostic-fabric.md          # 3-layer labboard_fabric architecture & future evolution
+│   └── research/
+│       └── heterogeneous-data-fabric.md     # Multi-machine heterogeneity, standards, & stack evaluation
+├── src/
+│   └── labboard_fabric/                     # Ingestion, SQLite catalog, profiling, organization & workspace
 ├── scripts/
-│   ├── setup-hooks.sh                  # One-time local Git hook activation & toolchain check
-│   └── hygiene/                        # Modular file, lint, test, and vulnerability checkers
-├── tests/                              # Automated test suite
-├── IMPLEMENTATION_PLAN.md              # M0–M6 engineering milestones & acceptance criteria
-├── pre-plan.txt                        # Product strategy & feasibility notes
-├── ideas.txt                           # Initial concept notes
-└── ruff.toml                           # Python lint & formatting rules
+│   ├── setup-hooks.sh                       # One-time local Git hook activation & toolchain check
+│   └── hygiene/                             # Modular secrets, file, lint, test, and vuln checkers
+├── tests/
+│   └── fixtures/                            # Deterministic synthetic multi-machine test fixtures
+├── IMPLEMENTATION_PLAN.md                   # M0–M6 engineering milestones & acceptance criteria
+├── pre-plan.txt                             # Product strategy & feasibility notes
+├── ideas.txt                                # Initial concept notes
+├── pyproject.toml                           # Package manifest and pytest configuration
+└── ruff.toml                                # Python lint & formatting rules
 ```
 
 ---
 
-## Development & Codebase Hygiene
+## Development, Testing & Codebase Hygiene
 
 ### Prerequisites
 
 - **Git**
-- **Python 3.12+** with `ruff` and `pytest` (optional: `uv`, `pip-audit`)
-- **Node.js 22+** and `npm` (used as the React/TypeScript frontend is scaffolded in M0)
+- **Python 3.12+** with `pydantic>=2.0`, `numpy>=2.0`, `openpyxl>=3.1`, `pytest`, and `ruff` (optional: `uv`, `pip-audit`, `gitleaks`)
+- **Node.js 22+** and `npm` (for future browser UI milestones)
 
 ### 1. Activate Git Hooks (One-Time Setup)
 
@@ -107,27 +180,32 @@ This configures `git config core.hooksPath .githooks` and verifies your local to
 
 | Hook | Scope | Checks Executed |
 | :--- | :--- | :--- |
-| **`pre-commit`** | Staged files | Dedicated secrets protection scanning exact staged Git blobs (`check-secrets.sh` / `check-secrets.py` + optional `gitleaks` via `.gitleaks.toml`), file/syntax/raw-lab-data guardrails (`check-files.py`), shell + Python (`ruff`) + JS/TS (`eslint`/`tsc`) lint & format checks (`check-lint.sh`), automated tests (`check-tests.sh`), and dependency vulnerability scans when manifests change (`check-vulns.sh`). |
-| **`pre-push`** | Full repository | Full-repo run of secrets protection, file hygiene, linting, formatting, test suites, and dependency vulnerability audits (`npm audit --audit-level=high`, `pip-audit`). |
-| **GitHub Actions CI** | Every push & PR to `main` | Runs Gitleaks plus `scripts/hygiene/run-all.sh --all --strict` (strict mode fails if vulnerability registries cannot be queried). |
+| **`pre-commit`** | Staged files | Secrets scanning on exact staged blobs (`check-secrets.sh` / `check-secrets.py` + optional `gitleaks`), file/syntax/raw-lab-data guardrails (`check-files.py`), shell + Python (`ruff`) + JS/TS lint/format checks (`check-lint.sh`), automated tests (`check-tests.sh`), and dependency vulnerability scans (`check-vulns.sh`). |
+| **`pre-push`** | Full repository | Full-repo run of secrets protection, file hygiene, linting, formatting, tests, and dependency vulnerability audits. |
+| **GitHub Actions CI** | Every push & PR to `main` | Runs Gitleaks plus `scripts/hygiene/run-all.sh --all --strict`. |
 
-### 3. Running Checks Manually
+### 3. Running Checks & Tests Manually
 
 ```bash
-# Run checks on staged files only (same as pre-commit)
-bash scripts/hygiene/run-all.sh --staged
-
-# Run checks across the entire repository (same as pre-push)
+# Run full repository hygiene suite (same as pre-push)
 bash scripts/hygiene/run-all.sh --all
+
+# Run hygiene checks on staged files only (same as pre-commit)
+bash scripts/hygiene/run-all.sh --staged
 
 # Run full checks with strict vulnerability enforcement (same as CI)
 bash scripts/hygiene/run-all.sh --all --strict
+
+# Run Python tests, lint, and formatting checks directly
+pytest -q
+ruff check scripts/ src/ tests/
+ruff format --check scripts/ src/ tests/
 ```
 
-### Secrets & Lab-Data Privacy Guardrails in Git
+### Secrets & Lab-Data Privacy Guardrails
 
-- **Dedicated Secrets Protection (`check-secrets.sh` / `check-secrets.py`):** Runs first on every commit against exact staged Git blobs (`git show :<path>`), blocking `.env*`/private-key/service-account files, provider tokens (AWS, GitHub, OpenAI, Anthropic, Google, Slack, Stripe, PyPI, npm, Hugging Face, JWTs, DB URIs with passwords), and high-entropy secret assignments while redacting findings in output. Install optional [`gitleaks`](https://github.com/gitleaks/gitleaks) (`brew install gitleaks`) to automatically layer Gitleaks (`.gitleaks.toml`) on top.
-- **Lab Data Guardrail (`check-files.py`):** Blocks committing raw binary/spreadsheet data formats (`.xlsx`, `.xls`, `.parquet`, `.fcs`, `.raw`) outside `tests/fixtures/` and `examples/`, and ignores `local-data/` in `.gitignore`.
+- **Dedicated Secrets Protection (`check-secrets.sh` / `check-secrets.py`):** Scans exact staged Git blobs (`git show :<path>`), blocking `.env*`, private keys, service-account credentials, provider tokens, connection URIs with passwords, and high-entropy assignments while redacting findings in output.
+- **Lab Data Guardrail (`check-files.py`):** Blocks committing binary/spreadsheet lab formats (`.xlsx`, `.xls`, `.parquet`, `.fcs`, `.raw`) outside `tests/fixtures/` and `examples/`, and ignores `local-data/` in `.gitignore`.
 
 ---
 
