@@ -353,7 +353,9 @@ class FabricCatalog:
                 return "identifier"
 
         if n_distinct <= 20 and avg_len <= 40:
-            if n_non_null <= 2 or uniqueness_ratio <= 0.6 or n_distinct <= 8:
+            if n_non_null >= 3 and n_distinct < n_non_null and uniqueness_ratio <= 0.75:
+                return "categorical"
+            if n_non_null <= 2 and (n_distinct < n_non_null or all_compact):
                 return "categorical"
 
         return "text"
