@@ -1,0 +1,6 @@
+sensor_id	Signal % (a/b)	Analyte [ug/mL]	Temp "Probe" / C (degC)	Zero Count
+0001	0.0	1.2	21.5	0
+0002	14.5	3.4	22.0	0
+0003	NA	<LOD	21.8	3
+0004		5.1	NA	NA
+0005	28.0	ND	22.4	5
