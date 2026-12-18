@@ -21,7 +21,7 @@ Its core Python package, **`labboard_fabric`**, stores raw exports immutably in 
 ```mermaid
 flowchart LR
     Files["Heterogeneous Lab Files\n(CSV / TSV / XLSX / JSON + BIDS Sidecars)"] --> L1["Layer 1: Immutable Ingestion\n(SHA-256, _lb_source_row, cell-safety guards)"]
-    L1 --> Raw["Immutable SQLite Tables\n(raw__<dataset_id>)"]
+    L1 --> Raw["Immutable SQLite Tables\n(raw__{dataset_id})"]
     Raw --> L2["Layer 2: Schema-on-Read Catalog\n(FabricCatalog + NumPy Profiler + DashboardRole)"]
     L2 --> Suggest["Advisory Suggestions\n(Alignment & Entity Link Candidates)"]
     Suggest -. "Researcher approves spec" .-> L3

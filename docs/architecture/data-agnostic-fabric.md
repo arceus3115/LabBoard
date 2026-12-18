@@ -36,7 +36,7 @@ flowchart TB
         Files["Heterogeneous Lab Files\n(CSV / TSV / XLSX / JSON + BIDS Sidecar)"]
         Parse["Raw Token Parser & Sidecar Loader\n(UTF-8, openpyxl, JSON/JSONL, 1-level flatten)"]
         Guards["Data Integrity Guards\n(Leading-zero IDs, 0 vs NULL, mixed tokens, unit hints)"]
-        RawTbl["Immutable SQLite Tables\n(raw__<dataset_id> + SHA-256 + _lb_source_row)"]
+        RawTbl["Immutable SQLite Tables\n(raw__{dataset_id} + SHA-256 + _lb_source_row)"]
     end
 
     subgraph L2["Layer 2: Schema-on-Read Catalog & Profiler (catalog.py)"]
