@@ -1,0 +1,14 @@
+LabBoard should at its core workflow be 
+1. Upload data in CSV, XLSX, TSV format or other formats used by labs
+2. LabBoard creates visualization and visibility dashboards regardless of what the data is 
+	- Stage One : data against assigned independent variables 
+	- Stage Two : data sent to the second derrivative / higher level analysis 
+	- Stage Three : data processed to the third derivative / even higher level analysis 
+		- these stages past three will be standard advanced statistical models 
+
+	^ need to do more research on what the different work here is
+
+3. Semi-Intelligent assignment of the lab base dashboard: 
+	- Make a "group" -> can select plots / visibility metrics of interest
+	- Have a home page with the homepage dashboard
+	- The groups appear on the list tabs.

@@ -1,0 +1,58 @@
+# LabBoard
+
+## Original Notes & Core Concepts
+- Stick some data into it and -> visualize
+- Basic standard visibility tooling for any lab for any data
+- A lot of underlying tools will need to be made to pre-create scripts or code to generate the needed visibility tools for the data we are given
+- Needs to be fairly simple and pain-free
+
+---
+
+## Iterative Brainstorming Cycles
+
+### Cycle 1: The Market Gap & Why "Any Lab, Any Data" Usually Fails
+- **Question:** Scientists already have GraphPad Prism, Excel, R, Python, and BioRender. Why is "stick data in -> visualize" still painful, and who is actually underserved?
+- **Research & Findings:** Today's lab software market is sharply split:
+  - **Point-and-click desktop tools** like **GraphPad Prism** ($1,000+/yr commercial, steep licensing for smaller labs) and **OriginPro** excel at publication-ready stats and curve fitting, while free alternatives like **JASP** and **jamovi** cover basic statistics.
+  - **Code-first stacks** (Python/Jupyter, R/ggplot2) are free and flexible but require programming fluency and constant environment troubleshooting.
+  - **Emerging AI/LIMS tools** like **Cypher AI** highlight the real bottleneck: across repeated assays, the hardest job isn't drawing one chart—it's avoiding manual reformatting and rerunning the *same* analysis cleanly on every new plate or batch.
+- **Pivot & Answer:** Don't build a generic BI dashboard (like Tableau) or a full LIMS. Position LabBoard as **"Drop-in Assay Visibility"**: a dead-simple bridge between raw instrument exports (CSVs, Excel sheets, plate-reader dumps) and repeatable, publication-grade visual summaries.
+
+### Cycle 2: The "Pre-Created Scripts" Problem (Data Standardization)
+- **Question:** How do we avoid writing thousands of brittle, one-off parsers for arbitrary lab data?
+- **Research & Findings:** The biopharma and lab engineering world has converged on the **Allotrope Simple Model (ASM)**—an open-source JSON schema standard for lab instruments (plate readers, HPLC, qPCR, cell counters, pH meters)—and the open-source Python library **`allotropy`**, which natively parses dozens of vendor instrument exports into clean, standardized JSON or flattened 2D CSVs. When a file isn't natively supported, a structured fallback parser (fuzzy column matching, unit extraction from headers, separating raw measurements from calculated fields) handles messy spreadsheets.
+- **Pivot & Answer:** Build a **3-tier Ingestion Pipeline** instead of hand-coding everything:
+  1. **Tier 1 (Native Lab Parsers):** Bundle `allotropy` to auto-detect and parse standard instrument files (e.g., Beckman, Molecular Devices, BioTek, qPCR exports) with zero user effort.
+  2. **Tier 2 (Smart Tabular Sniffer):** For generic CSV/XLSX/TSV files, auto-detect metadata header blocks, units, replicate columns, and experimental groups, letting the user confirm mappings in 2 clicks.
+  3. **Tier 3 (Reusable "Board Templates"):** Once a user tweaks a visualization (e.g., 4-parameter dose-response curve, bar-with-scatter + ANOVA, time-series QC chart), LabBoard saves the underlying transformation + chart script as a reusable template. Next week, they drop in the new file and the board updates instantly.
+
+### Cycle 3: Zero-Friction UX & Lab Data Privacy
+- **Question:** Academic and biotech labs hate installing software, hate managing Python dependencies, and are deeply wary of uploading unpublished IP or patient/assay data to third-party cloud servers. How do we make it truly pain-free?
+- **Research & Findings:** **Pyodide** and **DuckDB-Wasm** allow full Python (NumPy, SciPy, Pandas) and high-speed SQL querying to run *entirely inside the user's web browser via WebAssembly*—zero installation, zero server-side Python hosting costs, and complete local sandboxing where local files never have to leave the user's machine.
+- **Pivot & Answer:** Make LabBoard **local-first in the browser**. A grad student or bench scientist opens a URL, drags in a CSV or plate-reader export, and Pyodide + DuckDB-Wasm profiles the data, runs the stats (t-test, ANOVA, curve fitting), and renders interactive charts (Plotly or Vega-Lite) locally in milliseconds. Offer a one-click **"Export Python Script"** button so skeptical researchers can inspect the exact code for peer review and reproducibility.
+
+---
+
+## Intended Users
+
+| User Group | Primary Pain Point | Value Proposition | Monetization Tier |
+| :--- | :--- | :--- | :--- |
+| **Academic Grad Students & Postdocs** | Can't afford Prism; waste hours fighting Excel formatting or broken Python environments. | Free browser-based drop-in plots, built-in stats, SVG/PDF export for papers. | **Free** (local-first browser tool) |
+| **Biotech / Startup R&D Scientists** | Repeating the exact same plate/assay visualization every week across teams. | Shared team templates, auto-parsing of instrument files, instant QC dashboards. | **Team SaaS** ($25–$50/seat/mo) |
+| **Core Facilities & Lab Managers** | Delivering readable QC reports to dozens of researchers from shared instruments. | Auto-generated visual reports bundled with raw instrument downloads. | **Lab / Facility License** |
+
+---
+
+## High-Level Product Plan
+- **Drop-and-Detect Canvas:** Drag any CSV, XLSX, TSV, or supported instrument file into the browser. LabBoard auto-strips instrument metadata headers, detects independent/dependent variables and replicates, and recommends 3–5 domain-appropriate visualizations (e.g., violin/strip plots with error bars, dose-response curves, heatmaps for 96/384-well plates, time-series).
+- **One-Click Statistical Overlays:** Automatically run assumption checks and append p-values, error bars (SD/SEM/95% CI), and regression parameters without coding.
+- **Transparent, Reusable Recipes:** Every board generates a clean, downloadable Python script (Pandas + SciPy + Matplotlib/Plotly) and can be saved as a 1-click "Assay Recipe" for future runs.
+
+---
+
+## Implementation Roadmap
+1. **In-Browser Compute Core:** Build a lightweight React/TypeScript frontend powered by **Pyodide** (Pandas, SciPy, NumPy) and **DuckDB-Wasm** so all parsing and statistics run locally with zero install and zero backend compute costs.
+2. **Ingestion & Parser Layer:** Integrate `allotropy` (for standard ASM instrument parsing) alongside a heuristic tabular sniffer that handles multi-row headers, 96-well plate matrices, and unit extraction.
+3. **Visualization & Stats Library:** Implement the 8–10 highest-frequency lab chart templates (grouped bar + individual data points, box/violin, 4PL/5PL dose-response, plate heatmap, scatter + linear regression, Kaplan-Meier survival) using Plotly or Vega-Lite with publication-ready SVG/300-DPI PNG export.
+4. **Recipe Saving & Code Export:** Add JSON-serialized "Board Recipes" (column mappings + transforms + chart spec) and a clean Python script exporter for reproducibility and peer-review trust.
+5. **Validation & Beachhead Launch:** Pick **one** high-pain lab domain first (e.g., ELISA/plate-reader assays or qPCR in university biology labs), test with 15 bench scientists using their ugliest real-world export files, and expand parser coverage based on real failure logs.

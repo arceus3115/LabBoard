@@ -1,0 +1,66 @@
+# LabBoard .gitignore
+
+# Dependencies & package managers
+node_modules/
+.pnpm-store/
+.yarn/
+.pnp.*
+
+# Build & bundle outputs
+dist/
+build/
+out/
+.vite/
+.turbo/
+*.tsbuildinfo
+
+# Python environments & caches
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+*.egg-info/
+.uv-cache/
+
+# Test & coverage artifacts
+coverage/
+playwright-report/
+test-results/
+
+# Environment & secrets (never commit)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Local / real lab assay data (prevent accidental upload of unpublished lab data)
+local-data/
+*.raw
+*.fcs
+
+# OS & editor artifacts
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json
+*.swp
+*.swo
+*~
+
+# Logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+pnpm-debug.log*

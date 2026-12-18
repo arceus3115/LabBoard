@@ -1,0 +1,36 @@
+name: CI Hygiene & Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  hygiene:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install Python hygiene tools
+        run: python3 -m pip install --upgrade ruff pytest pip-audit pyyaml
+
+      - name: Install Node dependencies (when package-lock.json exists)
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          fi
+
+      - name: Run full hygiene, lint, test, and strict vulnerability suite
+        run: bash scripts/hygiene/run-all.sh --all --strict

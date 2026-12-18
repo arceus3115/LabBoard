@@ -1,0 +1,24 @@
+# Ruff linter and formatter configuration for LabBoard
+line-length = 100
+target-version = "py312"
+
+[lint]
+select = [
+    "E",   # pycodestyle errors
+    "F",   # Pyflakes
+    "W",   # pycodestyle warnings
+    "I",   # isort
+    "UP",  # pyupgrade
+    "B",   # flake8-bugbear
+    "S",   # flake8-bandit (security)
+]
+ignore = [
+    "S101",  # allow assert in tests
+    "S603",  # subprocess calls with static args
+    "S607",  # partial executable path (e.g., git)
+]
+
+[format]
+quote-style = "double"
+indent-style = "space"
+line-ending = "lf"

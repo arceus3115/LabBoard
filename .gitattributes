@@ -1,0 +1,19 @@
+# Normalize line endings across platforms
+* text=auto eol=lf
+
+# Force LF on shell scripts and git hooks
+*.sh text eol=lf
+.githooks/* text eol=lf
+
+# Binary files
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.pdf binary
+*.xlsx binary
+*.xls binary
+*.wasm binary
+*.arrow binary
+*.parquet binary
