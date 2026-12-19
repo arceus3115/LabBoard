@@ -30,6 +30,15 @@ from labboard_fabric.models import (
     UnitHint,
     ValueFrequency,
 )
+from labboard_fabric.organize import (
+    create_aligned_view,
+    create_linked_view,
+    describe_for_dashboard,
+    preview_entity_link,
+    suggest_attribute_alignments,
+    suggest_entity_links,
+)
+from labboard_fabric.workspace import FabricWorkspace
 
 __all__ = [
     "AlignmentCandidateSuggestion",
@@ -43,6 +52,7 @@ __all__ = [
     "EntityLinkSpec",
     "FabricCatalog",
     "FabricError",
+    "FabricWorkspace",
     "IngestionError",
     "LinkCandidateSuggestion",
     "LinkDiagnostics",
@@ -57,6 +67,12 @@ __all__ = [
     "UnitConflictError",
     "UnitHint",
     "ValueFrequency",
+    "create_aligned_view",
+    "create_linked_view",
+    "describe_for_dashboard",
     "ingest_file",
+    "preview_entity_link",
     "quote_ident",
+    "suggest_attribute_alignments",
+    "suggest_entity_links",
 ]
