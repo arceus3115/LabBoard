@@ -1,0 +1,17 @@
+{
+  "Manufacturer": "GE Medical Systems",
+  "MagneticFieldStrength": 3.0,
+  "PulseSequenceType": "FSPGR",
+  "acq.tr": {
+    "Units": "s",
+    "Description": "Repetition time in seconds"
+  },
+  "acq.te": {
+    "Units": "s",
+    "Description": "Echo time in seconds"
+  },
+  "hippocampal_volume": {
+    "Units": "mm³",
+    "Description": "Bilateral hippocampal volume"
+  }
+}

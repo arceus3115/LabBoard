@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -77,11 +78,12 @@ def test_inline_allowlist_marker_skips_line() -> None:
 
 
 def test_staged_mode_scans_exact_git_index_blob(tmp_path: Path) -> None:
-    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    clean_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, env=clean_env, check=True)
     secret_file = tmp_path / "leak.py"
     fake_gh = "ghp_" + "ZyXwVuTsRqPoNmLkJiHgFeDcBa9876543210"
     secret_file.write_text(f'TOKEN = "{fake_gh}"\n', encoding="utf-8")
-    subprocess.run(["git", "add", "leak.py"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "add", "leak.py"], cwd=tmp_path, env=clean_env, check=True)
 
     # Remove secret in working tree WITHOUT re-staging: staged blob still has the secret!
     secret_file.write_text('TOKEN = ""\n', encoding="utf-8")
@@ -89,6 +91,7 @@ def test_staged_mode_scans_exact_git_index_blob(tmp_path: Path) -> None:
     result = subprocess.run(
         [sys.executable, str(SCRIPT_PATH), "--staged"],
         cwd=tmp_path,
+        env=clean_env,
         capture_output=True,
         text=True,
     )

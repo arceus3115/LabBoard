@@ -1,0 +1,49 @@
+{
+  "study": "MultiSiteMRI",
+  "records": [
+    {
+      "subject_code": "SUB-0042",
+      "scan_date": "2025-02-01",
+      "site": "SiteC",
+      "acq": {
+        "tr": 2.0,
+        "te": 0.03
+      },
+      "hippocampal_volume": 3495.0,
+      "qc_flags": ["motion_ok", "snr_pass"]
+    },
+    {
+      "subject_code": "SUB-0105",
+      "scan_date": "2025-02-03",
+      "site": "SiteC",
+      "acq": {
+        "tr": 2.1,
+        "te": 0.032
+      },
+      "hippocampal_volume": 3390.5,
+      "qc_flags": ["motion_ok"]
+    },
+    {
+      "subject_code": "SUB-0512",
+      "scan_date": "2025-02-05",
+      "site": "SiteD",
+      "acq": {
+        "tr": 2.0,
+        "te": 0.03
+      },
+      "hippocampal_volume": null,
+      "qc_flags": ["incomplete_fov", "retest"]
+    },
+    {
+      "subject_code": "SUB-0604",
+      "scan_date": "2025-02-08",
+      "site": "SiteD",
+      "acq": {
+        "tr": 2.2,
+        "te": 0.035
+      },
+      "hippocampal_volume": 3612.8,
+      "qc_flags": []
+    }
+  ]
+}

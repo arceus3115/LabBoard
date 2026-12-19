@@ -82,11 +82,11 @@ if [[ "$HAS_PY_MANIFEST" -eq 1 ]] && { [[ "$MODE" == "all" ]] || [[ -n "$PY_MANI
       AUDIT_ARGS=(-r requirements.txt)
     fi
     set +e
-    PY_AUDIT_OUT="$("${AUDIT_CMD[@]}" "${AUDIT_ARGS[@]}" 2>&1)"
+    PY_AUDIT_OUT="$("${AUDIT_CMD[@]}" ${AUDIT_ARGS[@]+"${AUDIT_ARGS[@]}"} 2>&1)"
     PY_AUDIT_CODE=$?
     set -e
     if [[ "$PY_AUDIT_CODE" -ne 0 ]]; then
-      if printf '%s' "$PY_AUDIT_OUT" | grep -Eqi 'ConnectionError|NameResolutionError|Failed to establish|Temporary failure|offline'; then
+      if printf '%s' "$PY_AUDIT_OUT" | grep -Eqi 'ConnectionError|NameResolutionError|Failed to establish|Temporary failure|offline|Failed to fetch|Failed to download|dns error|Operation not permitted|network'; then
         if [[ "$STRICT" -eq 1 ]]; then
           echo "[vulns] ERROR: pip-audit could not reach PyPI/OSV in strict mode." >&2
           echo "$PY_AUDIT_OUT" >&2
