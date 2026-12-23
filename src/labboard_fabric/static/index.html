@@ -29,8 +29,8 @@
           type="button"
           id="btn-theme-toggle"
           class="btn-secondary"
-          aria-pressed="false"
-        >Theme: Auto</button>
+          aria-pressed="true"
+        >Theme: Dark</button>
       </div>
     </div>
   </header>
@@ -45,25 +45,21 @@
       <form
         id="upload-form"
         class="upload-bar"
-        method="post"
-        action="/api/datasets/upload"
         enctype="multipart/form-data"
         aria-labelledby="upload-heading"
       >
         <div id="drop-zone" class="upload-bar-row">
-          <div class="file-picker-wrap">
-            <label for="file-input" class="btn-secondary file-picker-btn">Choose files</label>
-            <input
-              id="file-input"
-              class="visually-hidden"
-              name="files"
-              type="file"
-              multiple
-              accept=".csv,.tsv,.tab,.xlsx,.xlsm,.json,.jsonl,.ndjson,.gz"
-            >
-          </div>
-          <span id="selected-files-list" class="selected-files-summary" aria-live="polite">No files selected</span>
-          <button type="submit" id="btn-upload-submit" class="btn-primary">Upload</button>
+          <button type="button" id="btn-choose-files" class="btn-secondary">Choose files</button>
+          <input
+            id="file-input"
+            name="files"
+            type="file"
+            multiple
+            hidden
+            accept=".csv,.tsv,.tab,.xlsx,.xlsm,.json,.jsonl,.ndjson,.gz,text/csv,text/tab-separated-values,text/plain,application/json,application/ld+json,application/x-ndjson,application/gzip,application/x-gzip,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel.sheet.macroEnabled.12"
+            aria-label="Choose data files"
+          >
+          <span id="selected-files-list" class="selected-files-summary" aria-live="polite">No file selected</span>
         </div>
       </form>
 
@@ -193,10 +189,6 @@
                 <div id="assoc-svg-host" class="svg-host"></div>
                 <figcaption id="assoc-figcaption" class="figure-caption"></figcaption>
               </figure>
-
-              <div id="assoc-readout" class="readout-strip" aria-live="polite">
-                Hover or focus a plotted point to inspect exact observation values.
-              </div>
 
               <details class="data-alt-details">
                 <summary>View Accessible Association Summary Table</summary>
@@ -447,7 +439,6 @@
       </summary>
       <div class="logs-body">
         <div class="logs-toolbar">
-          <span class="logs-hint">Uploads, ingestion latency, data integrity warnings, and view diagnostics</span>
           <button type="button" id="btn-logs-clear" class="btn-secondary btn-small">Clear</button>
         </div>
         <ol id="logs-list" class="logs-list" aria-label="Workspace logs and diagnostics">

@@ -81,6 +81,16 @@ def test_static_frontend_security_accessibility_and_monochrome_invariants() -> N
     assert "CSV &middot; TSV &middot; XLSX/XLSM" not in html_text
     assert "UNIT-GATED" not in html_text
     assert "M:N FAN-OUT BLOCKED BY DEFAULT" not in html_text
+    assert 'id="btn-choose-files"' in html_text
+    assert 'id="btn-upload-submit"' not in html_text
+    assert 'id="assoc-readout"' not in html_text
+    assert 'class="logs-hint"' not in html_text
+    assert "Theme: Dark" in html_text
+    assert "Theme: Terminal" not in js_text
+    assert "Theme: Auto" not in html_text
+    assert "Theme: Auto" not in js_text
+    # Ensure .visually-hidden never pops out on :focus-within/:active (which broke #file-input).
+    assert ".visually-hidden:where(:not(:focus-within" not in css_text
 
     # Single collapsible bottom Logs & Diagnostics drawer replaces scattered banners/warning boxes.
     assert 'id="logs-drawer"' in html_text
@@ -129,6 +139,7 @@ def test_static_serving_csp_and_path_traversal_guard() -> None:
         hdrs = {k.lower(): v for k, v in resp.headers.items()}
         assert resp.status == 200
         assert "text/html" in hdrs["content-type"]
+        assert hdrs["cache-control"] == "no-store"
         assert "connect-src 'self'" in hdrs["content-security-policy"]
         assert hdrs["x-content-type-options"] == "nosniff"
         assert b"LABBOARD // DATA FABRIC" in resp.body
@@ -211,6 +222,38 @@ def test_multipart_multi_format_upload_auto_sidecar_and_xlsx_all_sheets() -> Non
         )
         assert analyte["sqlite_type"] == "TEXT"
         assert any("<LOD" in w for w in analyte["coercion_warnings"])
+
+        # Standard BIDS same-stem sidecar (participants.tsv + participants.json) auto-pairs cleanly.
+        bids_tsv = b"participant_id\tage\n001\t34\n002\t28\n"
+        bids_json = json.dumps({"age": {"Units": "years", "Description": "Subject age"}}).encode()
+        ctype_bids, body_bids = _encode_multipart(
+            fields=[],
+            files=[
+                ("files", "participants.tsv", bids_tsv, "text/tab-separated-values"),
+                ("files", "participants.json", bids_json, "application/json"),
+            ],
+        )
+        resp_bids = mw.dispatch(
+            "POST", "/api/datasets/upload", {"Content-Type": ctype_bids}, body_bids
+        )
+        assert resp_bids.status == 201
+        bids_data = json.loads(resp_bids.body.decode("utf-8"))
+        assert bids_data["paired_sidecars"] == [
+            {"data_file": "participants.tsv", "sidecar_file": "participants.json"}
+        ]
+        age_attr = next(
+            a for a in bids_data["ingested"][0]["attributes"] if a["column_name"] == "age"
+        )
+        assert age_attr["unit_hint"]["normalized_unit"] == "years"
+
+        # Standalone sidecar upload returns a clear actionable 400 error instead of crashing.
+        ctype_sc, body_sc = _encode_multipart(
+            fields=[],
+            files=[("files", "participants.json", bids_json, "application/json")],
+        )
+        resp_sc = mw.dispatch("POST", "/api/datasets/upload", {"Content-Type": ctype_sc}, body_sc)
+        assert resp_sc.status == 400
+        assert "sidecar" in json.loads(resp_sc.body.decode("utf-8"))["error"]["message"].lower()
     finally:
         mw.close()
 
@@ -633,6 +676,25 @@ def test_live_http_server_loopback_transport() -> None:
                 assert b"LABBOARD // DATA FABRIC" in html
             finally:
                 conn2.close()
+
+            ctype, up_body = _encode_multipart(
+                fields=[],
+                files=[("files", "wire.csv", b"id,val\n001,4.5\n002,9.0\n", "text/csv")],
+            )
+            conn3 = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                conn3.request(
+                    "POST",
+                    "/api/datasets/upload",
+                    body=up_body,
+                    headers={"Content-Type": ctype},
+                )
+                resp3 = conn3.getresponse()
+                up_json = json.loads(resp3.read().decode("utf-8"))
+                assert resp3.status == 201
+                assert up_json["ingested"][0]["row_count"] == 2
+            finally:
+                conn3.close()
         finally:
             conn.close()
     finally:

@@ -6,11 +6,10 @@
   "use strict";
 
   const SVG_NS = "http://www.w3.org/2000/svg";
-  const THEME_MODES = ["auto", "light", "dark"];
+  const THEME_MODES = ["dark", "light"];
   const THEME_LABELS = {
-    auto: "Theme: Auto",
+    dark: "Theme: Dark",
     light: "Theme: Whiteboard",
-    dark: "Theme: Terminal",
   };
   const SHAPE_KINDS = ["circle-solid", "square-hollow", "triangle-hollow", "diamond-hollow"];
   const SHAPE_GLYPHS = ["●", "□", "△", "◇"];
@@ -33,6 +32,7 @@
     rowsOffset: 0,
     rowsLimit: 50,
     themeIdx: 0,
+    isUploading: false,
     queuedFiles: [],
     logs: [],
     seenWarningKeys: new Set(),
@@ -49,10 +49,11 @@
     btnResetWs: document.getElementById("btn-reset-ws"),
     btnThemeToggle: document.getElementById("btn-theme-toggle"),
     uploadForm: document.getElementById("upload-form"),
+    uploadSilo: document.querySelector(".upload-silo"),
     dropZone: document.getElementById("drop-zone"),
+    btnChooseFiles: document.getElementById("btn-choose-files"),
     fileInput: document.getElementById("file-input"),
     selectedFilesList: document.getElementById("selected-files-list"),
-    btnUploadSubmit: document.getElementById("btn-upload-submit"),
     targetRail: document.getElementById("target-rail"),
     tabs: Array.from(document.querySelectorAll('[role="tab"]')),
     panels: Array.from(document.querySelectorAll('[role="tabpanel"]')),
@@ -82,7 +83,6 @@
     assocLogY: document.getElementById("assoc-log-y"),
     assocSvgHost: document.getElementById("assoc-svg-host"),
     assocFigcaption: document.getElementById("assoc-figcaption"),
-    assocReadout: document.getElementById("assoc-readout"),
     assocSummaryTable: document.getElementById("assoc-summary-table"),
     distRoleBadge: document.getElementById("dist-role-badge"),
     distColSelect: document.getElementById("dist-col-select"),
@@ -413,16 +413,14 @@
     return data;
   }
 
-  // THEME TOGGLE (Auto / Whiteboard Light / Terminal Dark)
+  // THEME TOGGLE (Dark / Whiteboard Light)
   function applyTheme(mode) {
-    if (mode === "auto") {
-      delete document.documentElement.dataset.theme;
-    } else {
-      document.documentElement.dataset.theme = mode;
-    }
+    document.documentElement.dataset.theme = mode;
     el.btnThemeToggle.textContent = THEME_LABELS[mode];
     el.btnThemeToggle.setAttribute("aria-pressed", mode === "dark" ? "true" : "false");
   }
+
+  applyTheme(THEME_MODES[state.themeIdx]);
 
   el.btnThemeToggle.addEventListener("click", () => {
     state.themeIdx = (state.themeIdx + 1) % THEME_MODES.length;
@@ -483,55 +481,81 @@
   });
 
   // COMPACT FILE PICKER & DRAG-AND-DROP (auto-uploads on select or drop, all_sheets=true)
-  function updateQueuedFilesDisplay(files) {
-    state.queuedFiles = Array.from(files || []);
-    if (state.queuedFiles.length === 0) {
-      el.selectedFilesList.textContent = "No files selected";
-      return;
+  function formatFileSelectionSummary(files) {
+    const list = Array.from(files || []);
+    if (list.length === 0) {
+      return "No file selected";
     }
-    const summary = state.queuedFiles
-      .map((f) => `${f.name} (${(f.size / 1024).toFixed(1)} KiB)`)
-      .join(", ");
-    el.selectedFilesList.textContent = summary;
+    if (list.length === 1) {
+      return list[0].name;
+    }
+    return `${list.length} files: ${list.map((f) => f.name).join(", ")}`;
   }
 
+  el.btnChooseFiles.addEventListener("click", () => {
+    if (state.isUploading) return;
+    // Clear value prior to opening the OS dialog so re-selecting the same file always fires 'change'.
+    el.fileInput.value = "";
+    el.fileInput.click();
+  });
+
   el.fileInput.addEventListener("change", () => {
-    updateQueuedFilesDisplay(el.fileInput.files);
-    if (state.queuedFiles.length > 0) {
-      uploadFiles(state.queuedFiles);
+    const picked = Array.from(el.fileInput.files || []);
+    if (picked.length > 0) {
+      uploadFiles(picked);
     }
   });
 
+  // Prevent accidental file drops outside the bar from navigating away and destroying the session.
+  ["dragover", "drop"].forEach((evtName) => {
+    window.addEventListener(evtName, (evt) => {
+      if (evt.dataTransfer && Array.from(evt.dataTransfer.types || []).includes("Files")) {
+        evt.preventDefault();
+      }
+    });
+  });
+
+  const dropContainer = el.uploadSilo || el.dropZone;
+
   ["dragenter", "dragover"].forEach((evtName) => {
-    el.dropZone.addEventListener(evtName, (evt) => {
+    dropContainer.addEventListener(evtName, (evt) => {
       evt.preventDefault();
-      el.dropZone.classList.add("is-dragover");
+      dropContainer.classList.add("is-dragover");
     });
   });
 
-  ["dragleave", "drop"].forEach((evtName) => {
-    el.dropZone.addEventListener(evtName, (evt) => {
-      evt.preventDefault();
-      el.dropZone.classList.remove("is-dragover");
-    });
+  dropContainer.addEventListener("dragleave", (evt) => {
+    evt.preventDefault();
+    if (evt.relatedTarget && dropContainer.contains(evt.relatedTarget)) {
+      return;
+    }
+    dropContainer.classList.remove("is-dragover");
   });
 
-  el.dropZone.addEventListener("drop", (evt) => {
+  dropContainer.addEventListener("drop", (evt) => {
+    evt.preventDefault();
+    dropContainer.classList.remove("is-dragover");
     if (evt.dataTransfer && evt.dataTransfer.files && evt.dataTransfer.files.length > 0) {
-      updateQueuedFilesDisplay(evt.dataTransfer.files);
-      uploadFiles(state.queuedFiles);
+      uploadFiles(Array.from(evt.dataTransfer.files));
     }
   });
 
   async function uploadFiles(files) {
-    if (!files || files.length === 0) {
-      logError("Select or drop at least one data file before uploading.");
+    const fileList = Array.from(files || []);
+    if (fileList.length === 0 || state.isUploading) {
       return;
     }
-    el.btnUploadSubmit.disabled = true;
+    state.isUploading = true;
+    state.queuedFiles = fileList;
+    const selectionLabel = formatFileSelectionSummary(fileList);
+    el.btnChooseFiles.disabled = true;
+    el.btnChooseFiles.textContent = "Uploading…";
+    el.fileInput.disabled = true;
+    el.selectedFilesList.textContent = `Uploading ${selectionLabel}…`;
+
     try {
       const formData = new FormData();
-      for (const file of files) {
+      for (const file of fileList) {
         formData.append("files", file, file.name);
       }
       formData.append("all_sheets", "true");
@@ -549,22 +573,25 @@
           : "";
       logOk(`Ingested ${names.join(", ")} in ${totalMs.toFixed(1)} ms${sidecarNote}`);
 
-      el.fileInput.value = "";
-      updateQueuedFilesDisplay([]);
       const preferredTarget = data.ingested.length > 0 ? data.ingested[0].dataset_id : null;
-      applyWorkspaceUpdate(data.workspace, preferredTarget);
+      await applyWorkspaceUpdate(data.workspace, preferredTarget);
+      el.selectedFilesList.textContent = selectionLabel;
     } catch (err) {
+      const cleanMsg = err && err.apiError ? err.apiError.message : err.message;
+      el.selectedFilesList.textContent = `Upload error: ${cleanMsg}`;
       logError(err.message);
     } finally {
-      el.btnUploadSubmit.disabled = false;
+      state.isUploading = false;
+      state.queuedFiles = [];
+      el.fileInput.value = "";
+      el.fileInput.disabled = false;
+      el.btnChooseFiles.disabled = false;
+      el.btnChooseFiles.textContent = "Choose files";
     }
   }
 
   el.uploadForm.addEventListener("submit", (evt) => {
     evt.preventDefault();
-    const filesToSend =
-      state.queuedFiles.length > 0 ? state.queuedFiles : Array.from(el.fileInput.files || []);
-    uploadFiles(filesToSend);
   });
 
   el.btnLoadDemo.addEventListener("click", async () => {
@@ -575,7 +602,7 @@
       logOk(
         `Loaded demo study (${data.ingested.length} datasets) in ${totalMs.toFixed(1)} ms.`
       );
-      applyWorkspaceUpdate(data.workspace, data.ingested[0].dataset_id);
+      await applyWorkspaceUpdate(data.workspace, data.ingested[0].dataset_id);
     } catch (err) {
       logError(err.message);
     } finally {
@@ -595,8 +622,9 @@
       state.alignPlan = null;
       state.linkPlan = null;
       state.seenWarningKeys.clear();
+      el.selectedFilesList.textContent = "No file selected";
       logOk("Session cleared.");
-      applyWorkspaceUpdate(data.workspace, null);
+      await applyWorkspaceUpdate(data.workspace, null);
     } catch (err) {
       logError(err.message);
     }
@@ -653,7 +681,7 @@
     }
   }
 
-  function applyWorkspaceUpdate(workspace, preferredTargetId) {
+  async function applyWorkspaceUpdate(workspace, preferredTargetId) {
     state.workspace = workspace;
     renderTelemetry();
     renderOrganizeBuilders();
@@ -681,7 +709,7 @@
     renderTargetRail();
 
     if (nextTarget) {
-      selectTarget(nextTarget);
+      await selectTarget(nextTarget);
     } else {
       el.graphsEmpty.hidden = false;
       el.graphsWorkspace.hidden = true;
@@ -1117,8 +1145,10 @@
     shape.setAttribute("tabindex", "0");
     shape.setAttribute("role", "img");
     shape.setAttribute("aria-label", labelText);
-    shape.addEventListener("mouseenter", onInspect);
-    shape.addEventListener("focus", onInspect);
+    if (typeof onInspect === "function") {
+      shape.addEventListener("mouseenter", onInspect);
+      shape.addEventListener("focus", onInspect);
+    }
     svg.appendChild(shape);
   }
 
@@ -1404,9 +1434,7 @@
         : 0;
       const shapeKind = SHAPE_KINDS[shapeIdx];
       const info = `Row ${pt.sourceRow}: ${xAttr.original_name}=${fmtNum(pt.rawX)}, ${yAttr.original_name}=${fmtNum(pt.rawY)}${shapeAttr ? ` (${shapeAttr.original_name}=${pt.shapeKey})` : ""}`;
-      appendShapeMarker(svg, shapeKind, sx(pt.x), sy(pt.y), markerRadius, info, () => {
-        el.assocReadout.textContent = info;
-      });
+      appendShapeMarker(svg, shapeKind, sx(pt.x), sy(pt.y), markerRadius, info);
     }
 
     if (shapeAttr && shapeOrder.length > 0) {
@@ -1439,7 +1467,6 @@
       ? `n=${nPairedDisplay} paired (${nExcludedDisplay} NULL excluded${logNote}) · Pearson r=${pearsonR.toFixed(3)}${rhoStr} · OLS slope=${fmtNum(slope)}`
       : `n=${nPairedDisplay} paired (${nExcludedDisplay} NULL excluded${logNote}) · Linear fit withheld (constant axis or n < 3)`;
     el.assocFigcaption.textContent = statsSummary;
-    el.assocReadout.textContent = statsSummary;
 
     const tablePairs = [
       ["X Attribute", xAxisTitle],
@@ -1722,9 +1749,7 @@
         const px = laneCenter + pointCenterShift + frac * (jitterWidth / 2);
         const py = sy(entry.val);
         const info = `${groupAttr.original_name}=${gName} · Row ${entry.sourceRow}: ${formatAttrLabel(measureAttr)}=${fmtNum(entry.val)}`;
-        appendShapeMarker(svg, "circle-solid", px, py, 3.4, info, () => {
-          el.assocReadout.textContent = info;
-        });
+        appendShapeMarker(svg, "circle-solid", px, py, 3.4, info);
       }
 
       if (state.showOverlay) {
@@ -1785,10 +1810,6 @@
       : `${summaryRows.length} groups`;
     const etaNote = etaSquared !== null ? ` · η²=${etaSquared.toFixed(3)}` : "";
     el.assocFigcaption.textContent = `${nValidTotal} valid observations (${nExcludedTotal} NULL excluded) · ${groupScope}${etaNote}. Points (●) offset beside Mean ± 1 SD.`;
-    el.assocReadout.textContent = summaryRows
-      .slice(0, 6)
-      .map((r) => `${r.group}: ${fmtNum(r.mean)} ± ${fmtNum(r.sd)} (n=${r.n})`)
-      .join(" | ");
 
     const thead = document.createElement("thead");
     const hr = document.createElement("tr");
@@ -2123,9 +2144,7 @@
       const shapeKind = SHAPE_KINDS[sIdx % SHAPE_KINDS.length];
       for (const p of s.points) {
         const info = `${s.name} · ${timeAttr.original_name}=${p.x_label}: mean=${fmtNum(p.mean)} ± ${fmtNum(p.sd)} (n=${p.n})`;
-        appendShapeMarker(svg, shapeKind, sx(p.x), sy(p.mean), 4.5, info, () => {
-          el.assocReadout.textContent = info;
-        });
+        appendShapeMarker(svg, shapeKind, sx(p.x), sy(p.mean), 4.5, info);
       }
     });
 
@@ -2154,7 +2173,6 @@
     const rhoNote =
       trendRho !== null && trendRho !== undefined ? ` · Spearman trend ρ=${trendRho.toFixed(3)}` : "";
     el.assocFigcaption.textContent = `${nValid} valid observations across ${orderedTicks.length} ordered timepoints (${nExcluded} NULL excluded)${rhoNote}.`;
-    el.assocReadout.textContent = `${timeAttr.original_name} → ${formatAttrLabel(measureAttr)}${rhoNote}. Hover or focus any timepoint marker.`;
 
     // Accessible timepoint summary table.
     const thead = document.createElement("thead");
@@ -2427,12 +2445,6 @@
         rect.setAttribute("tabindex", "0");
         rect.setAttribute("role", "img");
         rect.setAttribute("aria-label", info);
-        rect.addEventListener("mouseenter", () => {
-          el.assocReadout.textContent = info;
-        });
-        rect.addEventListener("focus", () => {
-          el.assocReadout.textContent = info;
-        });
         svg.appendChild(rect);
         cursorX += segW;
       });
@@ -2460,7 +2472,6 @@
         ? ` · Showing top ${matrix.length}/${totalRowGroups} rows × ${colKeys.length}/${totalColGroups} cols`
         : "";
     el.assocFigcaption.textContent = `${nValid} paired observations (${nExcluded} NULL excluded)${vNote}${truncNote}.`;
-    el.assocReadout.textContent = `${rowAttr.original_name} × ${colAttr.original_name}${vNote}. Hover or focus any bar segment.`;
 
     // Contingency table alternative.
     const thead = document.createElement("thead");
@@ -3306,7 +3317,7 @@
         `Created combined view '${data.descriptor.title}' (${data.descriptor.row_count} rows).`
       );
       el.alignTitle.value = "";
-      applyWorkspaceUpdate(data.workspace, data.descriptor.target_id);
+      await applyWorkspaceUpdate(data.workspace, data.descriptor.target_id);
       selectTab(el.tabs[0]);
     } catch (err) {
       logError(err.message);
@@ -3347,7 +3358,7 @@
       });
       logOk(`Created linked view '${data.descriptor.title}' (${data.descriptor.row_count} rows).`);
       el.linkTitle.value = "";
-      applyWorkspaceUpdate(data.workspace, data.descriptor.target_id);
+      await applyWorkspaceUpdate(data.workspace, data.descriptor.target_id);
       selectTab(el.tabs[0]);
     } catch (err) {
       logError(err.message);
@@ -3486,7 +3497,7 @@
     renderLogsDrawer();
     try {
       const workspace = await apiJson("/api/workspace");
-      applyWorkspaceUpdate(workspace, null);
+      await applyWorkspaceUpdate(workspace, null);
     } catch (err) {
       logError(`Unable to connect to local LabBoard middleware: ${err.message}`);
     }

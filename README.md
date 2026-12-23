@@ -1,9 +1,9 @@
 # LabBoard
 
-**Local-first, data-agnostic ingestion and organization for heterogeneous scientific datasets.**
+**Local-first, data-agnostic ingestion, organization, and visibility for heterogeneous scientific datasets.**
 
-LabBoard bridges heterogeneous laboratory exports (`CSV`, `TSV`, `XLSX`, `JSON`/`JSONL`, and BIDS-style JSON sidecars) and repeatable visibility dashboards without silent data mutations or cloud data egress.
-Its core Python package, **`labboard_fabric`**, stores raw exports immutably in SQLite, profiles every attribute with NumPy, suggests candidate relationships, and builds researcher-approved non-destructive SQL views for downstream analytics and visualization.
+LabBoard bridges heterogeneous laboratory exports (`CSV`, `TSV`, `XLSX`/`XLSM`, `JSON`/`JSONL`, gzipped streams `.gz`, and BIDS-style JSON sidecars) and repeatable visibility dashboards without silent data mutations or cloud data egress.
+Its core Python package, **`labboard_fabric`**, stores raw exports immutably in SQLite, profiles every attribute with NumPy, suggests candidate relationships, builds researcher-approved non-destructive SQL views, and ships a zero-dependency monochrome **Terminal / Whiteboard GUI** for local inspection and site visibility graphs.
 
 ---
 
@@ -38,7 +38,10 @@ flowchart LR
 | :--- | :--- |
 | [AGENTS.md](AGENTS.md) | Concise repository router covering project rules, documentation map, development cycle, and exact check commands. |
 | [Data-Agnostic Fabric Architecture](docs/architecture/data-agnostic-fabric.md) | Three-layer `labboard_fabric` design: immutable ingestion, Schema-on-Read SQLite catalog, vertical/horizontal organization views, `OrganizedViewDescriptor`, and browser evolution. |
+| [Whiteboard & Terminal GUI Architecture](docs/architecture/whiteboard-gui.md) | Zero-dependency local HTTP middleware, multipart upload API, monochrome whiteboard/terminal design system, and siloed SVG site visibility graphs. |
+| [Ingestion Performance Benchmarks](docs/performance/ingestion-benchmarks.md) | `IngestionMetrics` definitions, before/after `10,000 × 25` CSV optimization results, multi-format suite measurements, and edge-case hardening matrix. |
 | [Heterogeneous Data Fabric Research](docs/research/heterogeneous-data-fabric.md) | Multi-machine dataset analysis, scientific boundary, standards synthesis (BIDS, Frictionless, Schema-on-Read), and Python vs. Go vs. Rust runtime evaluation. |
+| [Alternatives & Licensing Research](docs/research/alternatives-and-licensing.md) | Alternative tools comparison, free/open-source license matrix (and traps to avoid), and high-leverage technical decisions for `M0`–`M5`. |
 | [Implementation Plan](IMPLEMENTATION_PLAN.md) | Milestone breakdown (`M0`–`M6`), acceptance tests, browser feasibility checks, and pilot release gates. |
 | [Product & Market Exploration](pre-plan.txt) | Problem analysis, target user groups, competitive landscape, and product strategy notes. |
 | [Core Workflow Notes](ideas.txt) | Original concept notes covering multi-stage processing and named group-tab visibility. |
@@ -54,6 +57,41 @@ pip install -e .
 ```
 
 Or run scripts and examples directly with `PYTHONPATH=src` without installing.
+
+---
+
+## Local Visibility GUI (Whiteboard / Terminal)
+
+Launch the zero-dependency local HTTP middleware and black-and-white visibility whiteboard directly from the repository root:
+
+```bash
+# Run directly without installing (preloads synthetic multi-site demo study)
+PYTHONPATH=src python3 -m labboard_fabric --port 8765 --load-demo --open-browser
+
+# Or use the console script after `pip install -e .`
+labboard-ui --port 8765 --load-demo --open-browser
+
+# Persist the catalog to a local SQLite database file
+PYTHONPATH=src python3 -m labboard_fabric --db local-data/study.sqlite
+```
+
+Key capabilities:
+- **Multi-format drag-and-drop upload:** `.csv`, `.tsv`, `.tab`, `.xlsx`, `.xlsm`, `.json`, `.jsonl`, `.ndjson`, and `.gz` (with `64 MiB` upload cap and automatic BIDS `*_sidecar.json` pairing).
+- **Monochrome high-contrast UI:** `Whiteboard` (light), `Terminal` (dark), and `Auto` polarity modes with Forced Colors Mode support and zero external network egress (`connect-src 'self'`).
+- **Siloed site visibility graphs:** **[A] Pairwise Association Graph** (ranked Group/Site × Measure strip + `Mean ± SD` whisker and Measure × Measure scatter with distinct geometric markers `●`/`□`/`△`/`◇`), **[B] Attribute Distribution & 0 / NULL Integrity**, and **[C] Completeness & Cross-File Associations**.
+- **Interactive organization & audit tabs:** `[02] ATTRIBUTE SCHEMA`, `[03] ALIGN & LINK` (enforcing `UnitConflictError` and `M:N` `LinkIntegrityError` guards), and `[04] RAW ROWS`.
+
+---
+
+## Ingestion Benchmarks
+
+Run the repeatable deterministic benchmark suite across 5 synthetic workloads (`csv_10k_mixed`, `tsv_gz_5k`, `xlsx_5k_multisheet`, `json_5k_nested`, `jsonl_10k_stream`):
+
+```bash
+PYTHONPATH=src python3 scripts/benchmark_ingestion.py --repeats 3
+```
+
+See [Ingestion Performance Benchmarks](docs/performance/ingestion-benchmarks.md) for full `IngestionMetrics` definitions, before/after results (`10,000 × 25` CSV: **`229.5 ms`**, **7.3× faster**, **`54` SQLite queries**, **`28.58 MiB` peak heap**), and the edge-case hardening matrix.
 
 ---
 
@@ -139,7 +177,9 @@ with FabricWorkspace(":memory:") as ws:
 
 | Milestone | Status | Focus | Key Exit Criteria |
 | :--- | :--- | :--- | :--- |
-| **Core Fabric** | Implemented | `labboard_fabric` (Layers 1–3) | Multi-format ingestion (`CSV`/`TSV`/`XLSX`/`JSON` + BIDS sidecars), SQLite + NumPy catalog, vertical alignments, horizontal entity links, and uniform `OrganizedViewDescriptor`. |
+| **Core Fabric** | Implemented | `labboard_fabric` (Layers 1–3) | Multi-format ingestion (`CSV`/`TSV`/`XLSX`/`XLSM`/`JSON`/`JSONL`/`.gz` + BIDS sidecars), SQLite + NumPy catalog, vertical alignments, horizontal entity links, and uniform `OrganizedViewDescriptor`. |
+| **Ingestion Perf & Hardening** | Implemented | `IngestionMetrics` & Benchmarks | `7.3×` faster `10k × 25` CSV ingestion, batched profiling (`54` queries), `ingest_bytes`, UTF-16/Windows-1252 fallback, 64-bit integer overflow guard, and atomic rollback. |
+| **Local Visibility GUI** | Implemented | Middleware & Monochrome UI | Zero-dependency stdlib HTTP middleware (`127.0.0.1`), multipart upload with auto sidecar pairing, black-and-white Whiteboard/Terminal UI, and siloed SVG site visibility graphs. |
 | **M0** | Planned | Browser Feasibility | Offline run with zero network egress, DuckDB-Wasm ↔ Pyodide Arrow handoff, `allotropy` and export benchmarks. |
 | **M1** | Planned | Repeat Workflow | Two-click mapping preview, Home + Group Tabs, recipe save/replay, strict unit-conflict gating. |
 | **M2** | Planned | Expanded Ingestion | Tier 1 native ASM (`allotropy`), Tier 2 messy spreadsheet & 96/384-well matrix un-collapsing, Tier 3 replay contract. |
@@ -159,19 +199,28 @@ LabBoard/
 ├── AGENTS.md                                # Repository router, rules, and verification commands
 ├── docs/
 │   ├── architecture/
-│   │   └── data-agnostic-fabric.md          # 3-layer labboard_fabric architecture & future evolution
+│   │   ├── data-agnostic-fabric.md          # 3-layer labboard_fabric architecture & future evolution
+│   │   └── whiteboard-gui.md                # Local middleware API, monochrome UI, & visibility graphs
+│   ├── performance/
+│   │   └── ingestion-benchmarks.md          # IngestionMetrics, before/after results, & edge cases
 │   └── research/
+│       ├── alternatives-and-licensing.md    # Alternative tools comparison & OSS license matrix
 │       └── heterogeneous-data-fabric.md     # Multi-machine heterogeneity, standards, & stack evaluation
 ├── src/
 │   └── labboard_fabric/                     # Core Python package
 │       ├── __init__.py                      # Public package exports
-│       ├── catalog.py                       # SQLite catalog, raw tables, & NumPy profiler
+│       ├── __main__.py                      # CLI entrypoint (`python3 -m labboard_fabric` / `labboard-ui`)
+│       ├── benchmarks.py                    # Deterministic multi-format benchmark workloads
+│       ├── catalog.py                       # SQLite catalog, raw tables, batched profiling, & telemetry
 │       ├── exceptions.py                    # Domain-specific errors (UnitConflictError, LinkIntegrityError)
-│       ├── ingest.py                        # Multi-format & BIDS sidecar ingestion
-│       ├── models.py                        # Pydantic v2 specs, profiles, & descriptors
+│       ├── ingest.py                        # Multi-format, gzip, & BIDS sidecar ingestion
+│       ├── models.py                        # Pydantic v2 specs, profiles, metrics, & descriptors
 │       ├── organize.py                      # Alignment, entity linking, & dashboard descriptors
+│       ├── server.py                        # Local stdlib HTTP middleware & association analytics
+│       ├── static/                          # Monochrome Terminal/Whiteboard HTML, CSS, & JS
 │       └── workspace.py                     # High-level FabricWorkspace facade
 ├── scripts/
+│   ├── benchmark_ingestion.py               # Repeatable ingestion benchmark CLI
 │   ├── setup-hooks.sh                       # One-time local Git hook activation & toolchain check
 │   └── hygiene/                             # Modular secrets, file, lint, test, and vuln checkers
 ├── tests/

@@ -178,6 +178,31 @@ def _sidecar_target_stem(filename: str) -> str | None:
     return None
 
 
+_JSON_RECORD_WRAPPER_KEYS = frozenset({"data", "records", "rows", "items", "results", "entries"})
+
+
+def _looks_like_bids_sidecar_json(raw_bytes: bytes) -> bool:
+    """Return True when JSON bytes hold a BIDS metadata dictionary rather than tabular records."""
+    try:
+        parsed = json.loads(raw_bytes.decode("utf-8-sig"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return False
+    if not isinstance(parsed, dict) or not parsed:
+        return False
+    for key in _JSON_RECORD_WRAPPER_KEYS:
+        val = parsed.get(key)
+        if isinstance(val, list) and val and all(isinstance(item, dict) for item in val):
+            return False
+    list_of_dict_keys = [
+        k
+        for k, v in parsed.items()
+        if isinstance(v, list) and v and all(isinstance(item, dict) for item in v)
+    ]
+    if len(list_of_dict_keys) == 1:
+        return False
+    return True
+
+
 def _is_finite_number(val: Any) -> bool:
     if isinstance(val, bool) or val is None:
         return False
@@ -944,7 +969,7 @@ class LabBoardMiddleware:
 
         return MiddlewareResponse(
             status=200,
-            headers=_base_security_headers(content_type),
+            headers=_base_security_headers(content_type, no_store=True),
             body=target.read_bytes(),
         )
 
@@ -982,11 +1007,16 @@ class LabBoardMiddleware:
         if not candidate_files:
             raise IngestionError("No data files provided in upload request.")
 
-        # Auto-pair any *_sidecar.json uploaded alongside a matching data stem.
+        # Auto-pair *_sidecar.json AND standard BIDS <stem>.json sidecars uploaded with a table.
         data_parts: list[UploadedFilePart] = []
         auto_sidecars: dict[str, UploadedFilePart] = {}
         unmatched_sidecars: list[UploadedFilePart] = []
 
+        non_json_stems = {
+            _strip_all_data_suffixes(p.filename).lower()
+            for p in candidate_files
+            if not p.filename.lower().endswith(".json")
+        }
         data_stems = {
             _strip_all_data_suffixes(p.filename).lower()
             for p in candidate_files
@@ -994,9 +1024,22 @@ class LabBoardMiddleware:
         }
         for part in candidate_files:
             sc_stem = _sidecar_target_stem(part.filename)
+            part_stem = _strip_all_data_suffixes(part.filename).lower()
             if sc_stem is not None and sc_stem in data_stems:
                 auto_sidecars[sc_stem] = part
             elif sc_stem is not None and not data_stems:
+                unmatched_sidecars.append(part)
+            elif (
+                part.filename.lower().endswith(".json")
+                and part_stem in non_json_stems
+                and _looks_like_bids_sidecar_json(part.content)
+            ):
+                auto_sidecars[part_stem] = part
+            elif (
+                part.filename.lower().endswith(".json")
+                and len(candidate_files) == 1
+                and _looks_like_bids_sidecar_json(part.content)
+            ):
                 unmatched_sidecars.append(part)
             else:
                 data_parts.append(part)
@@ -1004,8 +1047,9 @@ class LabBoardMiddleware:
         if not data_parts:
             if unmatched_sidecars:
                 raise IngestionError(
-                    "Uploaded file looks like a BIDS sidecar JSON without a matching data table. "
-                    "Upload the data file together with its sidecar."
+                    f"'{unmatched_sidecars[0].filename}' looks like a BIDS metadata sidecar "
+                    "dictionary rather than a table of records. Select the data file "
+                    "(CSV/TSV/JSON) together with its sidecar."
                 )
             raise IngestionError("No data files provided in upload request.")
 
@@ -1319,8 +1363,41 @@ def create_server(
             # Silence default noisy stderr access logs during tests and clean CLI usage.
             return
 
+        def _read_chunked_body(self) -> bytes | None:
+            chunks = bytearray()
+            while True:
+                line = self.rfile.readline(65536)
+                if not line:
+                    break
+                size_token = line.split(b";", 1)[0].strip()
+                try:
+                    chunk_size = int(size_token, 16)
+                except ValueError:
+                    resp = _error_response(400, "InvalidChunkedBody", "Malformed chunk header.")
+                    self._send_response(resp)
+                    return None
+                if chunk_size == 0:
+                    # Consume trailing CRLF / headers after final 0-length chunk.
+                    while True:
+                        trailer = self.rfile.readline(65536)
+                        if not trailer or trailer in (b"\r\n", b"\n"):
+                            break
+                    break
+                if len(chunks) + chunk_size > middleware.max_upload_bytes:
+                    resp = _error_response(
+                        413,
+                        "PayloadTooLarge",
+                        f"Upload size exceeds limit of {middleware.max_upload_bytes} bytes.",
+                    )
+                    self._send_response(resp)
+                    return None
+                chunks.extend(self.rfile.read(chunk_size))
+                self.rfile.readline(16)
+            return bytes(chunks)
+
         def _handle(self, method: str) -> None:
             raw_len = self.headers.get("Content-Length")
+            transfer_enc = (self.headers.get("Transfer-Encoding") or "").lower()
             body = b""
             if raw_len is not None:
                 try:
@@ -1343,19 +1420,27 @@ def create_server(
                     self._send_response(resp)
                     return
                 body = self.rfile.read(content_length)
+            elif "chunked" in transfer_enc:
+                maybe_body = self._read_chunked_body()
+                if maybe_body is None:
+                    return
+                body = maybe_body
 
             hdrs = {k: v for k, v in self.headers.items()}
             resp = middleware.dispatch(method, self.path, hdrs, body)
             self._send_response(resp)
 
         def _send_response(self, resp: MiddlewareResponse) -> None:
-            self.send_response(resp.status)
-            for k, v in resp.headers.items():
-                self.send_header(k, v)
-            self.send_header("Content-Length", str(len(resp.body)))
-            self.send_header("Connection", "close")
-            self.end_headers()
-            self.wfile.write(resp.body)
+            try:
+                self.send_response(resp.status)
+                for k, v in resp.headers.items():
+                    self.send_header(k, v)
+                self.send_header("Content-Length", str(len(resp.body)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(resp.body)
+            except (BrokenPipeError, ConnectionResetError):
+                return
 
         def do_GET(self) -> None:  # noqa: N802
             self._handle("GET")
