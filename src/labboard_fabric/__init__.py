@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from labboard_fabric.benchmarks import run_ingestion_benchmark_suite
 from labboard_fabric.catalog import FabricCatalog, quote_ident
 from labboard_fabric.exceptions import (
     CatalogNotFoundError,
@@ -76,6 +77,7 @@ __all__ = [
     "ingest_file",
     "preview_entity_link",
     "quote_ident",
+    "run_ingestion_benchmark_suite",
     "suggest_attribute_alignments",
     "suggest_entity_links",
 ]
