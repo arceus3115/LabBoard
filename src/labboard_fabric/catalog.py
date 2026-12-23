@@ -5,17 +5,26 @@ from __future__ import annotations
 import datetime as dt
 import re
 import sqlite3
+import time
+import tracemalloc
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Literal
 
 import numpy as np
 
-from labboard_fabric.exceptions import CatalogNotFoundError
-from labboard_fabric.ingest import SQLiteType, ingest_file
+from labboard_fabric.exceptions import CatalogNotFoundError, IngestionError
+from labboard_fabric.ingest import (
+    MAX_DECOMPRESSED_BYTES,
+    ParsedDataset,
+    SQLiteType,
+    _ingest_bytes_with_timings,
+)
 from labboard_fabric.models import (
     AttributeProfile,
     DashboardRole,
     DatasetRecord,
+    IngestionMetrics,
     LogicalType,
     NumericSummary,
     OrganizedViewDescriptor,
@@ -66,6 +75,7 @@ _ID_PREFIXES = (
 )
 _COMPACT_CODE_RE = re.compile(r"^[A-Za-z0-9._:/-]+$")
 _VALID_SQLITE_TYPES = frozenset({"INTEGER", "REAL", "TEXT"})
+_BATCH_PROFILE_CHUNK = 64
 
 
 def quote_ident(name: str) -> str:
@@ -134,14 +144,20 @@ class FabricCatalog:
 
     def __init__(self, db_path: Path | str = ":memory:") -> None:
         self._db_path = str(db_path)
-        self._conn = sqlite3.connect(self._db_path)
+        self._conn = sqlite3.connect(self._db_path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
+        self._last_ingestion_metrics: IngestionMetrics | None = None
         self._init_schema()
 
     @property
     def connection(self) -> sqlite3.Connection:
         """Expose the underlying SQLite connection for view creation and SQL queries."""
         return self._conn
+
+    @property
+    def last_ingestion_metrics(self) -> IngestionMetrics | None:
+        """Return the telemetry snapshot from the most recent register_file/register_bytes call."""
+        return self._last_ingestion_metrics
 
     def close(self) -> None:
         """Close the SQLite catalog connection."""
@@ -193,6 +209,285 @@ class FabricCatalog:
             suffix += 1
         return candidate
 
+    def _register_parsed_datasets(
+        self,
+        parsed_datasets: list[ParsedDataset],
+        *,
+        source_name: str,
+        input_bytes: int,
+        decode_parse_ms: float,
+        type_inference_ms: float,
+        t_total_start: float,
+        started_tracemalloc: bool,
+    ) -> tuple[list[DatasetRecord], IngestionMetrics]:
+        query_count = 0
+
+        def _count_query(_sql: str) -> None:
+            nonlocal query_count
+            query_count += 1
+
+        self._conn.set_trace_callback(_count_query)
+        created_tables: list[str] = []
+        created_dataset_ids: list[str] = []
+        sqlite_load_ms = 0.0
+        catalog_profile_ms = 0.0
+
+        try:
+            registered: list[DatasetRecord] = []
+            for parsed in parsed_datasets:
+                dataset_id = self._allocate_dataset_id(parsed.name)
+                table_name = f"raw__{dataset_id}"
+                quoted_table = quote_ident(table_name)
+
+                col_defs = [
+                    '"_lb_dataset_id" TEXT NOT NULL',
+                    '"_lb_source_row" INTEGER NOT NULL',
+                ]
+                for col in parsed.columns:
+                    if col.sqlite_type not in _VALID_SQLITE_TYPES:
+                        raise ValueError(f"Unsupported SQLite type: {col.sqlite_type!r}")
+                    col_defs.append(f"{quote_ident(col.column_name)} {col.sqlite_type}")
+
+                create_sql = f"CREATE TABLE {quoted_table} ({', '.join(col_defs)})"
+
+                insert_cols = [
+                    '"_lb_dataset_id"',
+                    '"_lb_source_row"',
+                    *(quote_ident(col.column_name) for col in parsed.columns),
+                ]
+                placeholders = ", ".join(["?"] * len(insert_cols))
+                insert_sql = (
+                    f"INSERT INTO {quoted_table} ({', '.join(insert_cols)}) "  # noqa: S608
+                    f"VALUES ({placeholders})"
+                )
+
+                t_load_start = time.perf_counter()
+                with self._conn:
+                    self._conn.execute(create_sql)
+                    created_tables.append(table_name)
+                    if parsed.row_count > 0:
+                        # Avoid per-row Python trace callback overhead during bulk executemany.
+                        self._conn.set_trace_callback(None)
+                        try:
+                            self._conn.executemany(insert_sql, parsed.iter_sqlite_rows(dataset_id))
+                            query_count += 1
+                        finally:
+                            self._conn.set_trace_callback(_count_query)
+                sqlite_load_ms += (time.perf_counter() - t_load_start) * 1000.0
+
+                column_specs = [
+                    {
+                        "column_name": col.column_name,
+                        "original_name": col.original_name,
+                        "sqlite_type": col.sqlite_type,
+                        "logical_type": col.logical_type,
+                        "unit_hint": col.unit_hint,
+                        "description": col.description,
+                        "coercion_warnings": col.coercion_warnings,
+                    }
+                    for col in parsed.columns
+                ]
+
+                t_prof_start = time.perf_counter()
+                attributes = self.profile_relation_columns(table_name, dataset_id, column_specs)
+                catalog_profile_ms += (time.perf_counter() - t_prof_start) * 1000.0
+
+                ingested_at = dt.datetime.now(dt.UTC).isoformat()
+                record = DatasetRecord(
+                    dataset_id=dataset_id,
+                    name=parsed.name,
+                    source_path=parsed.source_path,
+                    source_format=parsed.source_format,
+                    sheet_name=parsed.sheet_name,
+                    sha256=parsed.sha256,
+                    ingested_at=ingested_at,
+                    table_name=table_name,
+                    row_count=parsed.row_count,
+                    sidecar_metadata=parsed.sidecar_metadata,
+                    attributes=attributes,
+                )
+
+                with self._conn:
+                    self._conn.execute(
+                        """
+                        INSERT INTO "_lb_datasets" (
+                            "dataset_id", "name", "table_name", "sha256",
+                            "ingested_at", "record_json"
+                        ) VALUES (?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            record.dataset_id,
+                            record.name,
+                            record.table_name,
+                            record.sha256,
+                            record.ingested_at,
+                            record.model_dump_json(),
+                        ),
+                    )
+                    created_dataset_ids.append(record.dataset_id)
+                registered.append(record)
+        except Exception:
+            self._conn.set_trace_callback(None)
+            with self._conn:
+                for ds_id in created_dataset_ids:
+                    self._conn.execute(
+                        'DELETE FROM "_lb_datasets" WHERE "dataset_id" = ?',
+                        (ds_id,),
+                    )
+                for tbl in created_tables:
+                    self._conn.execute(f"DROP TABLE IF EXISTS {quote_ident(tbl)}")
+            raise
+        finally:
+            self._conn.set_trace_callback(None)
+
+        total_ms = (time.perf_counter() - t_total_start) * 1000.0
+        total_sec = max(total_ms / 1000.0, 1e-9)
+        total_rows = sum(r.row_count for r in registered)
+        total_cols = sum(len(r.attributes) for r in registered)
+        total_cells = sum(r.row_count * len(r.attributes) for r in registered)
+        mib = input_bytes / (1024.0 * 1024.0)
+
+        peak_mib: float | None = None
+        mem_amp: float | None = None
+        if started_tracemalloc:
+            _, peak_bytes = tracemalloc.get_traced_memory()
+            peak_mib = round(peak_bytes / (1024.0 * 1024.0), 3)
+            mem_amp = round(peak_bytes / max(input_bytes, 1), 2)
+
+        metrics = IngestionMetrics(
+            dataset_ids=tuple(r.dataset_id for r in registered),
+            source_name=source_name,
+            source_format=registered[0].source_format,
+            input_bytes=input_bytes,
+            total_rows=total_rows,
+            total_columns=total_cols,
+            total_cells=total_cells,
+            decode_parse_ms=round(decode_parse_ms, 3),
+            type_inference_ms=round(type_inference_ms, 3),
+            sqlite_load_ms=round(sqlite_load_ms, 3),
+            catalog_profile_ms=round(catalog_profile_ms, 3),
+            total_ms=round(total_ms, 3),
+            rows_per_second=round(total_rows / total_sec, 1),
+            cells_per_second=round(total_cells / total_sec, 1),
+            mib_per_second=round(mib / total_sec, 3),
+            sqlite_query_count=query_count,
+            peak_memory_mib=peak_mib,
+            memory_amplification_ratio=mem_amp,
+        )
+        self._last_ingestion_metrics = metrics
+        return registered, metrics
+
+    def register_bytes_with_metrics(
+        self,
+        raw_bytes: bytes,
+        *,
+        source_name: str,
+        source_path: str | None = None,
+        name: str | None = None,
+        format_override: SourceFormat | None = None,
+        sheet_name: str | None = None,
+        all_sheets: bool = False,
+        sidecar_path: Path | str | None = None,
+        sidecar_data: Mapping[str, Any] | bytes | str | None = None,
+        max_decompressed_bytes: int = MAX_DECOMPRESSED_BYTES,
+        measure_memory: bool = False,
+    ) -> tuple[list[DatasetRecord], IngestionMetrics]:
+        """Ingest in-memory bytes into immutable raw SQLite table(s) and return metrics."""
+        was_tracing = tracemalloc.is_tracing()
+        started_tracemalloc = False
+        if measure_memory:
+            if not was_tracing:
+                tracemalloc.start()
+            else:
+                tracemalloc.reset_peak()
+            started_tracemalloc = True
+
+        t_total_start = time.perf_counter()
+        try:
+            parsed_datasets, decode_parse_ms, type_inference_ms = _ingest_bytes_with_timings(
+                raw_bytes,
+                source_name=source_name,
+                source_path=source_path if source_path is not None else source_name,
+                name=name,
+                format_override=format_override,
+                sheet_name=sheet_name,
+                all_sheets=all_sheets,
+                sidecar_path=sidecar_path,
+                sidecar_data=sidecar_data,
+                max_decompressed_bytes=max_decompressed_bytes,
+            )
+            return self._register_parsed_datasets(
+                parsed_datasets,
+                source_name=source_name,
+                input_bytes=len(raw_bytes),
+                decode_parse_ms=decode_parse_ms,
+                type_inference_ms=type_inference_ms,
+                t_total_start=t_total_start,
+                started_tracemalloc=started_tracemalloc,
+            )
+        finally:
+            if started_tracemalloc and not was_tracing:
+                tracemalloc.stop()
+
+    def register_bytes(
+        self,
+        raw_bytes: bytes,
+        *,
+        source_name: str,
+        name: str | None = None,
+        format_override: SourceFormat | None = None,
+        sheet_name: str | None = None,
+        all_sheets: bool = False,
+        sidecar_data: Mapping[str, Any] | bytes | str | None = None,
+        max_decompressed_bytes: int = MAX_DECOMPRESSED_BYTES,
+    ) -> list[DatasetRecord]:
+        """Ingest raw payload bytes into immutable SQLite table(s) and persist catalog."""
+        records, _ = self.register_bytes_with_metrics(
+            raw_bytes,
+            source_name=source_name,
+            name=name,
+            format_override=format_override,
+            sheet_name=sheet_name,
+            all_sheets=all_sheets,
+            sidecar_data=sidecar_data,
+            max_decompressed_bytes=max_decompressed_bytes,
+        )
+        return records
+
+    def register_file_with_metrics(
+        self,
+        path: Path | str,
+        *,
+        name: str | None = None,
+        format_override: SourceFormat | None = None,
+        sheet_name: str | None = None,
+        all_sheets: bool = False,
+        sidecar_path: Path | str | None = None,
+        max_decompressed_bytes: int = MAX_DECOMPRESSED_BYTES,
+        measure_memory: bool = False,
+    ) -> tuple[list[DatasetRecord], IngestionMetrics]:
+        """Ingest a file into immutable SQLite table(s), profile attributes, and return metrics."""
+        file_path = Path(path)
+        if not file_path.exists() or not file_path.is_file():
+            raise IngestionError(f"Source file not found: {file_path}")
+        try:
+            raw_bytes = file_path.read_bytes()
+        except OSError as exc:
+            raise IngestionError(f"Unable to read '{file_path}': {exc}") from exc
+
+        return self.register_bytes_with_metrics(
+            raw_bytes,
+            source_name=file_path.name,
+            source_path=str(file_path),
+            name=name,
+            format_override=format_override,
+            sheet_name=sheet_name,
+            all_sheets=all_sheets,
+            sidecar_path=sidecar_path,
+            max_decompressed_bytes=max_decompressed_bytes,
+            measure_memory=measure_memory,
+        )
+
     def register_file(
         self,
         path: Path | str,
@@ -202,107 +497,19 @@ class FabricCatalog:
         sheet_name: str | None = None,
         all_sheets: bool = False,
         sidecar_path: Path | str | None = None,
+        max_decompressed_bytes: int = MAX_DECOMPRESSED_BYTES,
     ) -> list[DatasetRecord]:
         """Ingest a file into immutable SQLite table(s), profile attributes, and persist catalog."""
-        parsed_datasets = ingest_file(
+        records, _ = self.register_file_with_metrics(
             path,
             name=name,
             format_override=format_override,
             sheet_name=sheet_name,
             all_sheets=all_sheets,
             sidecar_path=sidecar_path,
+            max_decompressed_bytes=max_decompressed_bytes,
         )
-
-        registered: list[DatasetRecord] = []
-        for parsed in parsed_datasets:
-            dataset_id = self._allocate_dataset_id(parsed.name)
-            table_name = f"raw__{dataset_id}"
-            quoted_table = quote_ident(table_name)
-
-            col_defs = [
-                '"_lb_dataset_id" TEXT NOT NULL',
-                '"_lb_source_row" INTEGER NOT NULL',
-            ]
-            for col in parsed.columns:
-                if col.sqlite_type not in _VALID_SQLITE_TYPES:
-                    raise ValueError(f"Unsupported SQLite type: {col.sqlite_type!r}")
-                col_defs.append(f"{quote_ident(col.column_name)} {col.sqlite_type}")
-
-            create_sql = f"CREATE TABLE {quoted_table} ({', '.join(col_defs)})"
-
-            insert_cols = [
-                '"_lb_dataset_id"',
-                '"_lb_source_row"',
-                *(quote_ident(col.column_name) for col in parsed.columns),
-            ]
-            placeholders = ", ".join(["?"] * len(insert_cols))
-            insert_sql = (
-                f"INSERT INTO {quoted_table} ({', '.join(insert_cols)}) "  # noqa: S608
-                f"VALUES ({placeholders})"
-            )
-
-            row_tuples = [
-                (
-                    dataset_id,
-                    row_idx,
-                    *(row.get(col.column_name) for col in parsed.columns),
-                )
-                for row_idx, row in enumerate(parsed.rows, start=1)
-            ]
-
-            with self._conn:
-                self._conn.execute(create_sql)
-                if row_tuples:
-                    self._conn.executemany(insert_sql, row_tuples)
-
-            column_specs = [
-                {
-                    "column_name": col.column_name,
-                    "original_name": col.original_name,
-                    "sqlite_type": col.sqlite_type,
-                    "logical_type": col.logical_type,
-                    "unit_hint": col.unit_hint,
-                    "description": col.description,
-                    "coercion_warnings": col.coercion_warnings,
-                }
-                for col in parsed.columns
-            ]
-            attributes = self.profile_relation_columns(table_name, dataset_id, column_specs)
-            ingested_at = dt.datetime.now(dt.UTC).isoformat()
-
-            record = DatasetRecord(
-                dataset_id=dataset_id,
-                name=parsed.name,
-                source_path=parsed.source_path,
-                source_format=parsed.source_format,
-                sheet_name=parsed.sheet_name,
-                sha256=parsed.sha256,
-                ingested_at=ingested_at,
-                table_name=table_name,
-                row_count=len(parsed.rows),
-                sidecar_metadata=parsed.sidecar_metadata,
-                attributes=attributes,
-            )
-
-            with self._conn:
-                self._conn.execute(
-                    """
-                    INSERT INTO "_lb_datasets" (
-                        "dataset_id", "name", "table_name", "sha256", "ingested_at", "record_json"
-                    ) VALUES (?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        record.dataset_id,
-                        record.name,
-                        record.table_name,
-                        record.sha256,
-                        record.ingested_at,
-                        record.model_dump_json(),
-                    ),
-                )
-            registered.append(record)
-
-        return registered
+        return records
 
     def _infer_relation_sqlite_type(self, quoted_rel: str, quoted_col: str) -> SQLiteType:
         query = (
@@ -360,6 +567,50 @@ class FabricCatalog:
 
         return "text"
 
+    def _batch_non_null_and_zero_counts(
+        self,
+        quoted_rel: str,
+        resolved_cols: list[tuple[str, SQLiteType]],
+    ) -> tuple[int, list[int], list[int]]:
+        """Compute total rows, non-null counts, and numeric zero counts in minimal scans."""
+        if not resolved_cols:
+            total_row = self._conn.execute(
+                f"SELECT COUNT(*) AS cnt FROM {quoted_rel}"  # noqa: S608
+            ).fetchone()
+            return (int(total_row["cnt"]) if total_row is not None else 0), [], []
+
+        n_total = 0
+        non_null_counts = [0] * len(resolved_cols)
+        zero_counts = [0] * len(resolved_cols)
+
+        for start in range(0, len(resolved_cols), _BATCH_PROFILE_CHUNK):
+            chunk = resolved_cols[start : start + _BATCH_PROFILE_CHUNK]
+            select_parts: list[str] = []
+            if start == 0:
+                select_parts.append('COUNT(*) AS "__lb_total"')
+            for offset, (col_name, sqlite_type) in enumerate(chunk):
+                idx = start + offset
+                qcol = quote_ident(col_name)
+                select_parts.append(f'COUNT({qcol}) AS "nn_{idx}"')
+                if sqlite_type in ("INTEGER", "REAL"):
+                    select_parts.append(
+                        f"SUM(CASE WHEN typeof({qcol}) IN ('integer', 'real') "
+                        f'AND {qcol} = 0 THEN 1 ELSE 0 END) AS "z_{idx}"'
+                    )
+            batch_sql = f"SELECT {', '.join(select_parts)} FROM {quoted_rel}"  # noqa: S608
+            row = self._conn.execute(batch_sql).fetchone()
+            if row is None:
+                continue
+            if start == 0:
+                n_total = int(row["__lb_total"])
+            for offset, (_, sqlite_type) in enumerate(chunk):
+                idx = start + offset
+                non_null_counts[idx] = int(row[f"nn_{idx}"])
+                if sqlite_type in ("INTEGER", "REAL"):
+                    zero_counts[idx] = int(row[f"z_{idx}"] or 0)
+
+        return n_total, non_null_counts, zero_counts
+
     def profile_relation_columns(
         self,
         relation_name: str,
@@ -368,22 +619,30 @@ class FabricCatalog:
     ) -> tuple[AttributeProfile, ...]:
         """Profile columns of any SQLite table or view into frozen AttributeProfile tuples."""
         quoted_rel = quote_ident(relation_name)
-        total_row = self._conn.execute(
-            f"SELECT COUNT(*) AS cnt FROM {quoted_rel}"  # noqa: S608
-        ).fetchone()
-        n_total = int(total_row["cnt"]) if total_row is not None else 0
 
-        profiles: list[AttributeProfile] = []
+        resolved_cols: list[tuple[str, SQLiteType]] = []
         for spec in column_specs:
-            column_name = str(spec["column_name"])
-            original_name = str(spec.get("original_name") or column_name)
-            quoted_col = quote_ident(column_name)
-
+            col_name = str(spec["column_name"])
             raw_sqlite_type = spec.get("sqlite_type")
             if raw_sqlite_type in _VALID_SQLITE_TYPES:
                 sqlite_type: SQLiteType = raw_sqlite_type
             else:
-                sqlite_type = self._infer_relation_sqlite_type(quoted_rel, quoted_col)
+                sqlite_type = self._infer_relation_sqlite_type(quoted_rel, quote_ident(col_name))
+            resolved_cols.append((col_name, sqlite_type))
+
+        n_total, non_null_counts, zero_counts = self._batch_non_null_and_zero_counts(
+            quoted_rel, resolved_cols
+        )
+
+        raw_cur = sqlite3.Cursor(self._conn)
+        raw_cur.row_factory = None
+
+        profiles: list[AttributeProfile] = []
+        for idx, (spec, (column_name, sqlite_type)) in enumerate(
+            zip(column_specs, resolved_cols, strict=True)
+        ):
+            original_name = str(spec.get("original_name") or column_name)
+            quoted_col = quote_ident(column_name)
 
             unit_hint = _coerce_unit_hint(spec.get("unit_hint"))
             description = spec.get("description")
@@ -391,23 +650,34 @@ class FabricCatalog:
             coercion_warnings = tuple(str(w) for w in raw_warnings)
             role_override: DashboardRole | None = spec.get("role_override")
 
-            stats_query = (
-                f"SELECT COUNT({quoted_col}) AS n_non_null, "  # noqa: S608
-                f"COUNT(DISTINCT {quoted_col}) AS n_distinct "
-                f"FROM {quoted_rel}"
-            )
-            stats_row = self._conn.execute(stats_query).fetchone()
-            n_non_null = int(stats_row["n_non_null"])
-            n_distinct = int(stats_row["n_distinct"])
+            n_non_null = non_null_counts[idx]
+            n_zero = zero_counts[idx]
             n_null = n_total - n_non_null
             null_ratio = (n_null / n_total) if n_total > 0 else 0.0
-            uniqueness_ratio = (n_distinct / n_non_null) if n_non_null > 0 else 0.0
 
-            if sqlite_type in ("INTEGER", "REAL") and n_non_null > 0:
-                zero_query = f"SELECT COUNT(*) AS cnt FROM {quoted_rel} WHERE {quoted_col} = 0"  # noqa: S608
-                n_zero = int(self._conn.execute(zero_query).fetchone()["cnt"])
-            else:
-                n_zero = 0
+            # Single GROUP BY + window COUNT(*) OVER () fetches n_distinct and top 10 together.
+            top_values: tuple[ValueFrequency, ...] = ()
+            n_distinct = 0
+            if n_non_null > 0:
+                top_query = (
+                    f"SELECT CAST({quoted_col} AS TEXT) AS val, COUNT(*) AS cnt, "  # noqa: S608
+                    f"COUNT(*) OVER () AS n_distinct "
+                    f"FROM {quoted_rel} WHERE {quoted_col} IS NOT NULL "
+                    f"GROUP BY {quoted_col} ORDER BY cnt DESC, val ASC LIMIT 10"
+                )
+                top_rows = self._conn.execute(top_query).fetchall()
+                if top_rows:
+                    n_distinct = int(top_rows[0]["n_distinct"])
+                    top_values = tuple(
+                        ValueFrequency(
+                            value=str(r["val"]),
+                            count=int(r["cnt"]),
+                            ratio=int(r["cnt"]) / n_non_null,
+                        )
+                        for r in top_rows
+                    )
+
+            uniqueness_ratio = (n_distinct / n_non_null) if n_non_null > 0 else 0.0
 
             raw_logical = spec.get("logical_type")
             if raw_logical is None:
@@ -447,39 +717,23 @@ class FabricCatalog:
                 and n_non_null > 0
             ):
                 num_query = (
-                    f"SELECT CAST({quoted_col} AS REAL) AS val FROM {quoted_rel} "  # noqa: S608
+                    f"SELECT CAST({quoted_col} AS REAL) FROM {quoted_rel} "  # noqa: S608
                     f"WHERE {quoted_col} IS NOT NULL"
                 )
-                raw_nums = [row["val"] for row in self._conn.execute(num_query).fetchall()]
-                arr = np.asarray(raw_nums, dtype=np.float64)
+                raw_cur.execute(num_query)
+                arr = np.fromiter((row[0] for row in raw_cur), dtype=np.float64, count=n_non_null)
                 finite = arr[np.isfinite(arr)]
                 if finite.size > 0:
+                    p25, median, p75 = np.percentile(finite, (25.0, 50.0, 75.0))
                     numeric_summary = NumericSummary(
                         min=float(np.min(finite)),
-                        p25=float(np.percentile(finite, 25)),
-                        median=float(np.percentile(finite, 50)),
+                        p25=float(p25),
+                        median=float(median),
                         mean=float(np.mean(finite)),
-                        p75=float(np.percentile(finite, 75)),
+                        p75=float(p75),
                         max=float(np.max(finite)),
                         stddev=float(np.std(finite, ddof=0)),
                     )
-
-            top_values: tuple[ValueFrequency, ...] = ()
-            if n_non_null > 0:
-                top_query = (
-                    f"SELECT CAST({quoted_col} AS TEXT) AS val, COUNT(*) AS cnt "  # noqa: S608
-                    f"FROM {quoted_rel} WHERE {quoted_col} IS NOT NULL "
-                    f"GROUP BY {quoted_col} ORDER BY cnt DESC, val ASC LIMIT 10"
-                )
-                top_rows = self._conn.execute(top_query).fetchall()
-                top_values = tuple(
-                    ValueFrequency(
-                        value=str(r["val"]),
-                        count=int(r["cnt"]),
-                        ratio=int(r["cnt"]) / n_non_null,
-                    )
-                    for r in top_rows
-                )
 
             is_candidate_key = (
                 n_total > 0
