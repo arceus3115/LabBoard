@@ -123,12 +123,19 @@
             <article class="silo-card graph-card" aria-labelledby="assoc-heading">
               <div class="card-head">
                 <h2 id="assoc-heading">[A] PAIRWISE ASSOCIATION GRAPH</h2>
-                <span class="head-meta" id="assoc-target-badge">--</span>
+                <span class="head-meta-group">
+                  <span class="pill pill-blue" id="assoc-cross-badge" hidden>&#9670; [CROSS-LINK]</span>
+                  <span class="head-meta" id="assoc-target-badge">--</span>
+                </span>
               </div>
 
               <div class="quick-picks-wrap">
                 <span class="field-caption">RANKED ASSOCIATIONS:</span>
                 <div id="assoc-quick-picks" class="chip-row"></div>
+                <div id="cross-link-toggle" class="chip-row" role="group" aria-label="Association pair filter" hidden>
+                  <button type="button" id="btn-cross-all" class="assoc-chip" aria-pressed="true">All Pairs</button>
+                  <button type="button" id="btn-cross-only" class="assoc-chip" aria-pressed="false">Cross-Link Only</button>
+                </div>
               </div>
 
               <div class="control-grid">
@@ -196,6 +203,15 @@
                   <table id="assoc-summary-table"></table>
                 </div>
               </details>
+            </article>
+
+            <!-- RELATIONAL DIAGNOSTICS & PROVENANCE (aligned_union / entity_link views only) -->
+            <article id="relational-card" class="silo-card graph-card" aria-labelledby="relational-heading" hidden>
+              <div class="card-head">
+                <h2 id="relational-heading">[R] RELATIONAL DIAGNOSTICS &amp; PROVENANCE</h2>
+                <span class="head-meta" id="relational-meta">--</span>
+              </div>
+              <div id="relational-body" class="diag-panel"></div>
             </article>
 
             <!-- SILOED LOWER PAIR: DISTRIBUTION + COMPLETENESS/CROSS-FILE -->
@@ -300,6 +316,18 @@
       <!-- PANEL 3: ALIGN & LINK BUILDER -->
       <div id="panel-organize" role="tabpanel" aria-labelledby="tab-organize" hidden="until-found">
         <div class="panel-body">
+          <!-- ENTITY OVERLAP UPSET MATRIX (needs 2+ datasets) -->
+          <article id="upset-card" class="silo-card" aria-labelledby="upset-heading" hidden>
+            <div class="card-head">
+              <h2 id="upset-heading">ENTITY OVERLAP UPSET MATRIX</h2>
+              <span class="head-meta" id="upset-meta">--</span>
+            </div>
+            <figure class="svg-figure">
+              <div id="upset-svg-host" class="svg-host"></div>
+              <figcaption id="upset-figcaption" class="figure-caption"></figcaption>
+            </figure>
+          </article>
+
           <div class="two-col-silos">
             <!-- COMBINE DATASETS (STACK) -->
             <article class="silo-card" aria-labelledby="align-heading">
@@ -316,6 +344,7 @@
                 <div id="align-plan-summary" class="plan-summary" aria-live="polite">
                   Upload 2+ datasets to auto-match shared columns.
                 </div>
+                <div id="align-plan-preview" class="plan-preview"></div>
 
                 <div id="align-mismatch-wrap" class="checkbox-row override-row" hidden>
                   <input type="checkbox" id="align-allow-mismatch">
@@ -363,6 +392,7 @@
                 <div id="link-plan-summary" class="plan-summary" aria-live="polite">
                   Upload 2+ datasets to auto-detect join keys.
                 </div>
+                <div id="link-plan-preview" class="plan-preview"></div>
 
                 <div id="link-mn-wrap" class="checkbox-row override-row" hidden>
                   <input type="checkbox" id="link-allow-mn">
@@ -451,5 +481,19 @@
   <footer class="site-footer">
     <span id="footer-target-info">LOCALHOST SESSION</span>
   </footer>
+
+  <!-- Polite completion announcer (kept outside the modal: content on a non-interactive page is not announced) -->
+  <div id="sr-announcer" class="visually-hidden" role="status" aria-live="polite" aria-atomic="true"></div>
+
+  <!-- BLOCKING LOADING MODAL: opened only via showModal(); native top layer blocks the rest of the page -->
+  <dialog id="loading-modal" aria-labelledby="loading-modal-title" closedby="none">
+    <h2 id="loading-modal-title">Loading data</h2>
+    <p id="loading-file-counter" class="loading-counter">Preparing&hellip;</p>
+    <div class="loading-progress-row">
+      <label id="loading-stage-label" for="loading-progress">Starting&hellip;</label>
+      <progress id="loading-progress" max="100"></progress>
+      <span id="loading-percent" class="loading-percent">0%</span>
+    </div>
+  </dialog>
 </body>
 </html>

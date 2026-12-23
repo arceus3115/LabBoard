@@ -1,5 +1,6 @@
 /* LabBoard Local Visibility Whiteboard Frontend
- * Zero external dependencies, safe DOM APIs only, pure monochrome SVG visualizations.
+ * Zero external dependencies, safe DOM APIs only. Monochrome structural chrome plus WCAG AA primary-color
+ * visual aids (--accent-*, --series-*) that are always paired with geometric markers or line styles.
  */
 
 (() => {
@@ -11,8 +12,16 @@
     dark: "Theme: Dark",
     light: "Theme: Whiteboard",
   };
-  const SHAPE_KINDS = ["circle-solid", "square-hollow", "triangle-hollow", "diamond-hollow"];
-  const SHAPE_GLYPHS = ["●", "□", "△", "◇"];
+  const SHAPE_KINDS = [
+    "circle-solid",
+    "square-hollow",
+    "triangle-hollow",
+    "diamond-hollow",
+    "plus-stroke",
+    "cross-stroke",
+  ];
+  const SHAPE_GLYPHS = ["●", "□", "△", "◇", "+", "×"];
+  const SERIES_COUNT = 6;
   const LINE_DASHES = ["", "7 4", "2 3", "9 3 2 3"];
   const MAX_GROUPS_SHOWN = 10;
   const MAX_POINTS_PER_GROUP = 60;
@@ -32,8 +41,12 @@
     rowsOffset: 0,
     rowsLimit: 50,
     themeIdx: 0,
-    isUploading: false,
+    isLoading: false,
     queuedFiles: [],
+    crossLinkOnly: false,
+    upsetSeq: 0,
+    relMeasure: "",
+    relAssocKey: "",
     logs: [],
     seenWarningKeys: new Set(),
     alignPlan: null,
@@ -131,6 +144,26 @@
     logsList: document.getElementById("logs-list"),
     btnLogsClear: document.getElementById("btn-logs-clear"),
     footerTargetInfo: document.getElementById("footer-target-info"),
+    srAnnouncer: document.getElementById("sr-announcer"),
+    loadingModal: document.getElementById("loading-modal"),
+    loadingTitle: document.getElementById("loading-modal-title"),
+    loadingFileCounter: document.getElementById("loading-file-counter"),
+    loadingStageLabel: document.getElementById("loading-stage-label"),
+    loadingProgress: document.getElementById("loading-progress"),
+    loadingPercent: document.getElementById("loading-percent"),
+    upsetCard: document.getElementById("upset-card"),
+    upsetMeta: document.getElementById("upset-meta"),
+    upsetSvgHost: document.getElementById("upset-svg-host"),
+    upsetFigcaption: document.getElementById("upset-figcaption"),
+    alignPlanPreview: document.getElementById("align-plan-preview"),
+    linkPlanPreview: document.getElementById("link-plan-preview"),
+    relationalCard: document.getElementById("relational-card"),
+    relationalMeta: document.getElementById("relational-meta"),
+    relationalBody: document.getElementById("relational-body"),
+    crossLinkToggle: document.getElementById("cross-link-toggle"),
+    btnCrossAll: document.getElementById("btn-cross-all"),
+    btnCrossOnly: document.getElementById("btn-cross-only"),
+    assocCrossBadge: document.getElementById("assoc-cross-badge"),
   };
 
   function clearNode(node) {
@@ -493,13 +526,14 @@
   }
 
   el.btnChooseFiles.addEventListener("click", () => {
-    if (state.isUploading) return;
+    if (state.isLoading) return;
     // Clear value prior to opening the OS dialog so re-selecting the same file always fires 'change'.
     el.fileInput.value = "";
     el.fileInput.click();
   });
 
   el.fileInput.addEventListener("change", () => {
+    if (state.isLoading) return;
     const picked = Array.from(el.fileInput.files || []);
     if (picked.length > 0) {
       uploadFiles(picked);
@@ -535,59 +569,290 @@
   dropContainer.addEventListener("drop", (evt) => {
     evt.preventDefault();
     dropContainer.classList.remove("is-dragover");
+    if (state.isLoading) return;
     if (evt.dataTransfer && evt.dataTransfer.files && evt.dataTransfer.files.length > 0) {
       uploadFiles(Array.from(evt.dataTransfer.files));
     }
   });
 
-  async function uploadFiles(files) {
-    const fileList = Array.from(files || []);
-    if (fileList.length === 0 || state.isUploading) {
+  // BLOCKING LOADING MODAL (native <dialog> via showModal(): top layer blocks the page, no manual focus trap)
+  function announce(message) {
+    // The announcer lives outside the dialog; call it after the modal closes so the page is interactive again.
+    el.srAnnouncer.textContent = "";
+    window.setTimeout(() => {
+      el.srAnnouncer.textContent = message;
+    }, 60);
+  }
+
+  function setLoadingProgress(pct, stage, counterText) {
+    if (stage !== undefined && stage !== null) {
+      el.loadingStageLabel.textContent = stage;
+    }
+    if (counterText !== undefined && counterText !== null) {
+      el.loadingFileCounter.textContent = counterText;
+    }
+    if (pct === null || pct === undefined || Number.isNaN(pct)) {
+      el.loadingProgress.removeAttribute("value");
+      el.loadingPercent.textContent = "--%";
       return;
     }
-    state.isUploading = true;
-    state.queuedFiles = fileList;
-    const selectionLabel = formatFileSelectionSummary(fileList);
-    el.btnChooseFiles.disabled = true;
-    el.btnChooseFiles.textContent = "Uploading…";
-    el.fileInput.disabled = true;
-    el.selectedFilesList.textContent = `Uploading ${selectionLabel}…`;
+    const value = Math.max(0, Math.min(100, pct));
+    el.loadingProgress.value = value;
+    el.loadingPercent.textContent = `${Math.round(value)}%`;
+  }
 
+  // Cancel (Escape / back gesture) must never close the modal mid-load, even where closedby="none" is unsupported.
+  el.loadingModal.addEventListener("cancel", (evt) => {
+    if (state.isLoading) {
+      evt.preventDefault();
+    }
+  });
+
+  // Repeated Escape without user activation can still close a modal in some engines; re-open while loading.
+  el.loadingModal.addEventListener("close", () => {
+    if (state.isLoading && !el.loadingModal.open) {
+      el.loadingModal.showModal();
+    }
+  });
+
+  async function runBlockingTask({ title, counter, stage }, task) {
+    if (state.isLoading) return undefined;
+    state.isLoading = true;
+    el.loadingTitle.textContent = title;
+    setLoadingProgress(0, stage || "Starting…", counter || "");
+    if (!el.loadingModal.open) {
+      el.loadingModal.showModal();
+    }
+    let creepTimer = null;
+    const ctl = {
+      set: setLoadingProgress,
+      stopCreep() {
+        if (creepTimer !== null) {
+          window.clearInterval(creepTimer);
+          creepTimer = null;
+        }
+      },
+      // Ease the bar from `from` toward (never reaching) `to` while the server works without byte feedback.
+      creep(from, to, stage2) {
+        ctl.stopCreep();
+        let current = from;
+        setLoadingProgress(current, stage2 === undefined ? null : stage2);
+        creepTimer = window.setInterval(() => {
+          current += (to - current) * 0.07;
+          setLoadingProgress(current);
+        }, 140);
+      },
+    };
     try {
+      return await task(ctl);
+    } finally {
+      ctl.stopCreep();
+      state.isLoading = false;
+      if (el.loadingModal.open) {
+        el.loadingModal.close();
+      }
+    }
+  }
+
+  // SEQUENTIAL UPLOAD UNITS (a <stem>.json / <stem>_sidecar.json sidecar always travels with <stem>.<ext>)
+  function splitFileStem(name) {
+    const base = name.replace(/\.gz$/i, "");
+    const dot = base.lastIndexOf(".");
+    return {
+      stem: dot > 0 ? base.slice(0, dot) : base,
+      ext: dot > 0 ? base.slice(dot + 1).toLowerCase() : "",
+    };
+  }
+
+  function groupUploadUnits(files) {
+    const parsed = files.map((file) => ({ file, ...splitFileStem(file.name) }));
+    const dataStems = new Set(
+      parsed.filter((p) => p.ext !== "json").map((p) => p.stem.toLowerCase())
+    );
+    const units = [];
+    const unitByStem = new Map();
+    for (const p of parsed) {
+      const stemKey = p.stem.toLowerCase();
+      let anchor = null;
+      if (p.ext === "json") {
+        const baseKey = stemKey.replace(/_sidecar$/, "");
+        if (dataStems.has(baseKey)) anchor = baseKey;
+      } else {
+        anchor = stemKey;
+      }
+      if (anchor === null) {
+        units.push({ files: [p.file] });
+        continue;
+      }
+      let unit = unitByStem.get(anchor);
+      if (!unit) {
+        unit = { files: [] };
+        unitByStem.set(anchor, unit);
+        units.push(unit);
+      }
+      unit.files.push(p.file);
+    }
+    for (const unit of units) {
+      unit.files.sort(
+        (a, b) => Number(/\.json$/i.test(a.name)) - Number(/\.json$/i.test(b.name))
+      );
+      unit.label = unit.files.map((f) => f.name).join(" + ");
+      unit.bytes = unit.files.reduce((acc, f) => acc + f.size, 0);
+    }
+    return units;
+  }
+
+  function postUploadUnit(unit, includeSuggestions, onProgress) {
+    return new Promise((resolve, reject) => {
       const formData = new FormData();
-      for (const file of fileList) {
+      for (const file of unit.files) {
         formData.append("files", file, file.name);
       }
       formData.append("all_sheets", "true");
-
-      const data = await apiJson("/api/datasets/upload", {
-        method: "POST",
-        body: formData,
+      const xhr = new XMLHttpRequest();
+      xhr.open(
+        "POST",
+        `/api/datasets/upload?include_suggestions=${includeSuggestions ? "true" : "false"}`
+      );
+      xhr.responseType = "text";
+      xhr.upload.addEventListener("progress", (evt) => {
+        if (evt.lengthComputable && evt.total > 0) {
+          onProgress(evt.loaded / evt.total, false);
+        }
       });
+      xhr.upload.addEventListener("load", () => onProgress(1, true));
+      xhr.addEventListener("load", () => {
+        let data = null;
+        try {
+          data = JSON.parse(xhr.responseText);
+        } catch (parseErr) {
+          data = null;
+        }
+        if (xhr.status >= 200 && xhr.status < 300 && data) {
+          resolve(data);
+          return;
+        }
+        const apiErr =
+          data && data.error
+            ? data.error
+            : { type: "HTTPError", message: xhr.statusText || `HTTP ${xhr.status}` };
+        const wrapped = new Error(`${apiErr.type}: ${apiErr.message}`);
+        wrapped.apiError = apiErr;
+        reject(wrapped);
+      });
+      xhr.addEventListener("error", () => reject(new Error("NetworkError: upload request failed")));
+      xhr.addEventListener("abort", () => reject(new Error("NetworkError: upload aborted")));
+      xhr.send(formData);
+    });
+  }
 
-      const names = data.ingested.map((d) => `${d.name} (${d.row_count}x${d.attributes.length})`);
-      const totalMs = data.metrics.reduce((acc, m) => acc + m.total_ms, 0);
-      const sidecarNote =
-        data.paired_sidecars && data.paired_sidecars.length > 0
-          ? ` · Paired sidecars: ${data.paired_sidecars.map((s) => s.sidecar_file).join(", ")}`
-          : "";
-      logOk(`Ingested ${names.join(", ")} in ${totalMs.toFixed(1)} ms${sidecarNote}`);
+  async function uploadFiles(files) {
+    const fileList = Array.from(files || []);
+    if (fileList.length === 0 || state.isLoading) {
+      return;
+    }
+    const units = groupUploadUnits(fileList);
+    const totalBytes = Math.max(1, fileList.reduce((acc, f) => acc + f.size, 0));
+    const selectionLabel = formatFileSelectionSummary(fileList);
+    state.queuedFiles = fileList;
+    el.btnChooseFiles.disabled = true;
+    el.btnChooseFiles.textContent = "Loading…";
+    el.fileInput.disabled = true;
+    el.selectedFilesList.textContent = `Loading ${selectionLabel}…`;
+    let completion = "";
 
-      const preferredTarget = data.ingested.length > 0 ? data.ingested[0].dataset_id : null;
-      await applyWorkspaceUpdate(data.workspace, preferredTarget);
-      el.selectedFilesList.textContent = selectionLabel;
+    try {
+      await runBlockingTask(
+        {
+          title: "Loading data files",
+          counter: `File 1 of ${fileList.length}`,
+          stage: "Preparing upload…",
+        },
+        async (ctl) => {
+          const ingested = [];
+          const metrics = [];
+          const sidecars = [];
+          const failures = [];
+          let finalWorkspace = null;
+          let doneBytes = 0;
+          let filesDone = 0;
+
+          for (let i = 0; i < units.length; i += 1) {
+            const unit = units[i];
+            const isFinal = i === units.length - 1;
+            const firstNo = filesDone + 1;
+            const lastNo = filesDone + unit.files.length;
+            const counter = `File ${firstNo === lastNo ? firstNo : `${firstNo}–${lastNo}`} of ${fileList.length} · ${unit.label}`;
+            ctl.set((55 * doneBytes) / totalBytes, `Uploading ${unit.label}`, counter);
+            try {
+              const data = await postUploadUnit(unit, isFinal, (frac, uploaded) => {
+                const pct = Math.min(55, (55 * (doneBytes + unit.bytes * frac)) / totalBytes);
+                if (uploaded && isFinal) {
+                  ctl.creep(pct, 78, `Cataloging ${unit.label} and matching columns…`);
+                } else if (uploaded) {
+                  ctl.set(pct, `Cataloging ${unit.label}…`);
+                } else {
+                  ctl.set(pct, `Uploading ${unit.label}`);
+                }
+              });
+              ingested.push(...(data.ingested || []));
+              metrics.push(...(data.metrics || []));
+              sidecars.push(...(data.paired_sidecars || []));
+              if (isFinal) finalWorkspace = data.workspace;
+            } catch (err) {
+              ctl.stopCreep();
+              failures.push(err);
+              logError(`${unit.label}: ${err.message}`);
+            }
+            doneBytes += unit.bytes;
+            filesDone += unit.files.length;
+          }
+
+          ctl.stopCreep();
+          if (ingested.length === 0) {
+            throw failures[0] || new Error("UploadError: no files were ingested");
+          }
+          if (!finalWorkspace) {
+            ctl.creep(78, 80, "Refreshing workspace catalog…");
+            finalWorkspace = await apiJson("/api/workspace");
+            ctl.stopCreep();
+          }
+
+          const names = ingested.map((d) => `${d.name} (${d.row_count}x${d.attributes.length})`);
+          const totalMs = metrics.reduce((acc, m) => acc + m.total_ms, 0);
+          const sidecarNote =
+            sidecars.length > 0
+              ? ` · Paired sidecars: ${sidecars.map((s) => s.sidecar_file).join(", ")}`
+              : "";
+          logOk(
+            `Ingested ${names.join(", ")} in ${totalMs.toFixed(1)} ms across ${units.length} sequential unit(s)${sidecarNote}`
+          );
+
+          ctl.set(80, "Rendering visibility graphs…", `${ingested.length} dataset(s) cataloged`);
+          ctl.creep(80, 98);
+          await applyWorkspaceUpdate(finalWorkspace, ingested[0].dataset_id);
+          ctl.stopCreep();
+          ctl.set(100, "Done");
+          el.selectedFilesList.textContent = selectionLabel;
+          completion =
+            failures.length > 0
+              ? `Loaded ${ingested.length} dataset(s); ${failures.length} file group(s) failed. See Logs & Diagnostics.`
+              : `Loaded ${ingested.length} dataset(s) from ${fileList.length} file(s).`;
+        }
+      );
     } catch (err) {
       const cleanMsg = err && err.apiError ? err.apiError.message : err.message;
       el.selectedFilesList.textContent = `Upload error: ${cleanMsg}`;
       logError(err.message);
+      completion = `Upload failed: ${cleanMsg}`;
     } finally {
-      state.isUploading = false;
       state.queuedFiles = [];
       el.fileInput.value = "";
       el.fileInput.disabled = false;
       el.btnChooseFiles.disabled = false;
       el.btnChooseFiles.textContent = "Choose files";
     }
+    if (completion) announce(completion);
   }
 
   el.uploadForm.addEventListener("submit", (evt) => {
@@ -595,22 +860,43 @@
   });
 
   el.btnLoadDemo.addEventListener("click", async () => {
+    if (state.isLoading) return;
     el.btnLoadDemo.disabled = true;
+    let completion = "";
     try {
-      const data = await apiJson("/api/datasets/demo", { method: "POST" });
-      const totalMs = data.metrics.reduce((acc, m) => acc + m.total_ms, 0);
-      logOk(
-        `Loaded demo study (${data.ingested.length} datasets) in ${totalMs.toFixed(1)} ms.`
+      await runBlockingTask(
+        {
+          title: "Loading demo study",
+          counter: "Synthetic multi-machine demo datasets",
+          stage: "Ingesting demo files…",
+        },
+        async (ctl) => {
+          ctl.creep(0, 55);
+          const data = await apiJson("/api/datasets/demo", { method: "POST" });
+          ctl.stopCreep();
+          const totalMs = data.metrics.reduce((acc, m) => acc + m.total_ms, 0);
+          logOk(
+            `Loaded demo study (${data.ingested.length} datasets) in ${totalMs.toFixed(1)} ms.`
+          );
+          ctl.set(80, "Rendering visibility graphs…", `${data.ingested.length} dataset(s) cataloged`);
+          ctl.creep(80, 98);
+          await applyWorkspaceUpdate(data.workspace, data.ingested[0].dataset_id);
+          ctl.stopCreep();
+          ctl.set(100, "Done");
+          completion = `Loaded demo study with ${data.ingested.length} datasets.`;
+        }
       );
-      await applyWorkspaceUpdate(data.workspace, data.ingested[0].dataset_id);
     } catch (err) {
       logError(err.message);
+      completion = `Demo study failed: ${err.message}`;
     } finally {
       el.btnLoadDemo.disabled = false;
     }
+    if (completion) announce(completion);
   });
 
   el.btnResetWs.addEventListener("click", async () => {
+    if (state.isLoading) return;
     try {
       const data = await apiJson("/api/workspace/reset", {
         method: "POST",
@@ -676,7 +962,10 @@
       btn.className = "target-btn";
       btn.setAttribute("aria-pressed", item.id === state.activeTargetId ? "true" : "false");
       btn.textContent = `[${item.badge}] ${item.label} (${item.meta})`;
-      btn.addEventListener("click", () => selectTarget(item.id));
+      btn.addEventListener("click", () => {
+        if (state.isLoading) return;
+        selectTarget(item.id);
+      });
       el.targetRail.appendChild(btn);
     }
   }
@@ -728,6 +1017,8 @@
       const vis = await apiJson(
         `/api/targets/${encodeURIComponent(targetId)}/visibility?limit=1500`
       );
+      normalizeVisibilityPayload(vis);
+      state.crossLinkOnly = false;
       state.visibility = vis;
       el.graphsEmpty.hidden = true;
       el.graphsWorkspace.hidden = false;
@@ -1007,20 +1298,54 @@
     updateLogScaleControls();
   }
 
+  function updateCrossLinkToggle() {
+    const isLink = Boolean(
+      state.visibility && state.visibility.descriptor && state.visibility.descriptor.kind === "entity_link"
+    );
+    el.crossLinkToggle.hidden = !isLink;
+    el.btnCrossAll.setAttribute("aria-pressed", state.crossLinkOnly ? "false" : "true");
+    el.btnCrossOnly.setAttribute("aria-pressed", state.crossLinkOnly ? "true" : "false");
+  }
+
+  function updateCrossLinkBadge() {
+    const vis = state.visibility;
+    let isCross = false;
+    if (vis) {
+      if (state.assocMode === "grouped") {
+        isCross = (vis.grouped_associations || []).some(
+          (g) => g.group_col === state.assocX && g.measure_col === state.assocY && g.is_cross_link
+        );
+      } else if (state.assocMode === "scatter") {
+        isCross = (vis.numeric_associations || []).some(
+          (n) =>
+            n.is_cross_link &&
+            ((n.x_col === state.assocX && n.y_col === state.assocY) ||
+              (n.x_col === state.assocY && n.y_col === state.assocX))
+        );
+      }
+    }
+    el.assocCrossBadge.hidden = !isCross;
+  }
+
   function renderQuickAssociationChips() {
     clearNode(el.assocQuickPicks);
+    updateCrossLinkToggle();
     if (!state.visibility) return;
     const picks = [];
+    const onlyCross = state.crossLinkOnly;
+    const limit = onlyCross ? 6 : 3;
+    const keep = (item) => !onlyCross || Boolean(item.is_cross_link);
 
-    for (const g of (state.visibility.grouped_associations || []).slice(0, 3)) {
+    for (const g of (state.visibility.grouped_associations || []).filter(keep).slice(0, limit)) {
       picks.push({
         mode: "grouped",
         x: g.group_col,
         y: g.measure_col,
+        cross: Boolean(g.is_cross_link),
         label: `${g.group_label} → ${g.measure_label} (η²=${g.eta_squared.toFixed(2)})`,
       });
     }
-    for (const n of (state.visibility.numeric_associations || []).slice(0, 3)) {
+    for (const n of (state.visibility.numeric_associations || []).filter(keep).slice(0, limit)) {
       const rhoVal = n.spearman_rho !== null && n.spearman_rho !== undefined ? n.spearman_rho : null;
       const statTxt =
         n.fit_available && n.r !== null
@@ -1032,32 +1357,38 @@
         mode: "scatter",
         x: n.x_col,
         y: n.y_col,
+        cross: Boolean(n.is_cross_link),
+        simpson: Boolean(n.simpson_paradox),
         label: `${n.x_label} ↔ ${n.y_label} (${statTxt})`,
       });
     }
-    for (const t of (state.visibility.temporal_associations || []).slice(0, 2)) {
-      const rhoTxt =
-        t.trend_rho !== null && t.trend_rho !== undefined ? `ρ=${t.trend_rho.toFixed(2)}` : `${t.n_timepoints} pts`;
-      picks.push({
-        mode: "temporal",
-        x: t.time_col,
-        y: t.measure_col,
-        label: `${t.time_label} ↗ ${t.measure_label} (${rhoTxt})`,
-      });
-    }
-    for (const c of (state.visibility.categorical_associations || []).slice(0, 2)) {
-      picks.push({
-        mode: "categorical",
-        x: c.row_col,
-        y: c.col_col,
-        label: `${c.row_label} × ${c.col_label} (V=${c.cramers_v.toFixed(2)})`,
-      });
+    if (!onlyCross) {
+      for (const t of (state.visibility.temporal_associations || []).slice(0, 2)) {
+        const rhoTxt =
+          t.trend_rho !== null && t.trend_rho !== undefined ? `ρ=${t.trend_rho.toFixed(2)}` : `${t.n_timepoints} pts`;
+        picks.push({
+          mode: "temporal",
+          x: t.time_col,
+          y: t.measure_col,
+          label: `${t.time_label} ↗ ${t.measure_label} (${rhoTxt})`,
+        });
+      }
+      for (const c of (state.visibility.categorical_associations || []).slice(0, 2)) {
+        picks.push({
+          mode: "categorical",
+          x: c.row_col,
+          y: c.col_col,
+          label: `${c.row_label} × ${c.col_label} (V=${c.cramers_v.toFixed(2)})`,
+        });
+      }
     }
 
     if (picks.length === 0) {
       const span = document.createElement("span");
       span.className = "empty-inline";
-      span.textContent = "Select any columns below to plot.";
+      span.textContent = onlyCross
+        ? "No cross-link association pairs found. Choose “All Pairs”."
+        : "Select any columns below to plot.";
       el.assocQuickPicks.appendChild(span);
       return;
     }
@@ -1066,10 +1397,11 @@
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "assoc-chip";
-      const isSelected =
-        state.assocMode === p.mode && state.assocX === p.x && state.assocY === p.y;
+      const isSelected = state.assocMode === p.mode && state.assocX === p.x && state.assocY === p.y;
       btn.setAttribute("aria-pressed", isSelected ? "true" : "false");
-      btn.textContent = p.label;
+      if (p.cross) btn.appendChild(makePill("◆ [CROSS-LINK]", "blue"));
+      if (p.simpson) btn.appendChild(makePill("▲ [SIMPSON]", "red"));
+      btn.appendChild(document.createTextNode(p.cross || p.simpson ? ` ${p.label}` : p.label));
       btn.addEventListener("click", () => {
         state.assocMode = p.mode;
         state.assocX = p.x;
@@ -1083,6 +1415,16 @@
       el.assocQuickPicks.appendChild(btn);
     }
   }
+
+  el.btnCrossAll.addEventListener("click", () => {
+    state.crossLinkOnly = false;
+    renderQuickAssociationChips();
+  });
+
+  el.btnCrossOnly.addEventListener("click", () => {
+    state.crossLinkOnly = true;
+    renderQuickAssociationChips();
+  });
 
   // GRAPH A: HIGH-CONTRAST MONOCHROME SVG PAIRWISE ASSOCIATION GRAPH
   function computeTicks(minVal, maxVal, count = 5) {
@@ -1102,46 +1444,68 @@
     return { min: lo, max: hi, ticks };
   }
 
-  function appendShapeMarker(svg, kind, cx, cy, r, labelText, onInspect) {
-    let shape;
+  // Builds one marker node. Color is always paired with a distinct geometric shape.
+  function buildMarkerNode(kind, cx, cy, r, color) {
+    const sw = "1.75";
     if (kind === "square-hollow") {
-      shape = svgEl("rect", {
+      return svgEl("rect", {
         x: cx - r,
         y: cy - r,
         width: r * 2,
         height: r * 2,
         fill: "var(--surface)",
-        stroke: "var(--ink)",
-        "stroke-width": "1.75",
-      });
-    } else if (kind === "triangle-hollow") {
-      const h = r * 1.15;
-      const pts = `${cx},${cy - h} ${cx - h},${cy + h} ${cx + h},${cy + h}`;
-      shape = svgEl("polygon", {
-        points: pts,
-        fill: "var(--surface)",
-        stroke: "var(--ink)",
-        "stroke-width": "1.75",
-      });
-    } else if (kind === "diamond-hollow") {
-      const d = r * 1.25;
-      const pts = `${cx},${cy - d} ${cx + d},${cy} ${cx},${cy + d} ${cx - d},${cy}`;
-      shape = svgEl("polygon", {
-        points: pts,
-        fill: "var(--surface)",
-        stroke: "var(--ink)",
-        "stroke-width": "1.75",
-      });
-    } else {
-      shape = svgEl("circle", {
-        cx,
-        cy,
-        r,
-        fill: "var(--ink)",
-        stroke: "var(--surface)",
-        "stroke-width": "1.25",
+        stroke: color,
+        "stroke-width": sw,
       });
     }
+    if (kind === "triangle-hollow") {
+      const h = r * 1.15;
+      return svgEl("polygon", {
+        points: `${cx},${cy - h} ${cx - h},${cy + h} ${cx + h},${cy + h}`,
+        fill: "var(--surface)",
+        stroke: color,
+        "stroke-width": sw,
+      });
+    }
+    if (kind === "diamond-hollow") {
+      const d = r * 1.25;
+      return svgEl("polygon", {
+        points: `${cx},${cy - d} ${cx + d},${cy} ${cx},${cy + d} ${cx - d},${cy}`,
+        fill: "var(--surface)",
+        stroke: color,
+        "stroke-width": sw,
+      });
+    }
+    if (kind === "plus-stroke") {
+      const a = r * 1.25;
+      return svgEl("path", {
+        d: `M${cx - a} ${cy}H${cx + a}M${cx} ${cy - a}V${cy + a}`,
+        fill: "none",
+        stroke: color,
+        "stroke-width": "2.4",
+      });
+    }
+    if (kind === "cross-stroke") {
+      const a = r * 0.95;
+      return svgEl("path", {
+        d: `M${cx - a} ${cy - a}L${cx + a} ${cy + a}M${cx - a} ${cy + a}L${cx + a} ${cy - a}`,
+        fill: "none",
+        stroke: color,
+        "stroke-width": "2.4",
+      });
+    }
+    return svgEl("circle", {
+      cx,
+      cy,
+      r,
+      fill: color,
+      stroke: "var(--surface)",
+      "stroke-width": "1.25",
+    });
+  }
+
+  function appendShapeMarker(svg, kind, cx, cy, r, labelText, onInspect, color = "var(--ink)") {
+    const shape = buildMarkerNode(kind, cx, cy, r, color);
     shape.setAttribute("tabindex", "0");
     shape.setAttribute("role", "img");
     shape.setAttribute("aria-label", labelText);
@@ -1166,6 +1530,7 @@
       ? ` · plotting ${state.visibility.returned_rows} strided of ${desc.row_count} rows`
       : ` · ${desc.row_count} rows`;
     el.assocTargetBadge.textContent = `${desc.title}${sampleNote}`;
+    updateCrossLinkBadge();
 
     if (!xAttr || !yAttr) {
       const p = document.createElement("p");
@@ -1416,8 +1781,8 @@
           y1: sy(slope * x1 + intercept),
           x2: sx(x2),
           y2: sy(slope * x2 + intercept),
-          stroke: "var(--ink)",
-          "stroke-width": "1.75",
+          stroke: "var(--accent-blue)",
+          "stroke-width": "2.5",
           "stroke-dasharray": "6 4",
         })
       );
@@ -1434,27 +1799,28 @@
         : 0;
       const shapeKind = SHAPE_KINDS[shapeIdx];
       const info = `Row ${pt.sourceRow}: ${xAttr.original_name}=${fmtNum(pt.rawX)}, ${yAttr.original_name}=${fmtNum(pt.rawY)}${shapeAttr ? ` (${shapeAttr.original_name}=${pt.shapeKey})` : ""}`;
-      appendShapeMarker(svg, shapeKind, sx(pt.x), sy(pt.y), markerRadius, info);
+      appendShapeMarker(
+        svg,
+        shapeKind,
+        sx(pt.x),
+        sy(pt.y),
+        markerRadius,
+        info,
+        null,
+        shapeAttr ? seriesColor(shapeIdx) : "var(--ink)"
+      );
     }
 
     if (shapeAttr && shapeOrder.length > 0) {
-      const legendText = shapeOrder
-        .slice(0, 4)
-        .map((k, idx) => `${SHAPE_GLYPHS[idx]} ${k}`)
-        .join("   ");
-      svg.appendChild(
-        svgEl(
-          "text",
-          {
-            x: m.left + plotW,
-            y: 16,
-            "text-anchor": "end",
-            "font-size": "11",
-            "font-weight": "700",
-            fill: "var(--ink)",
-          },
-          legendText
-        )
+      drawColoredLegend(
+        svg,
+        shapeOrder.slice(0, SERIES_COUNT).map((k, idx) => ({
+          kind: seriesKind(idx),
+          color: seriesColor(idx),
+          label: truncateLabel(k, 14),
+        })),
+        m.left + plotW,
+        16
       );
     }
 
@@ -1737,6 +2103,14 @@
           `n=${rowSummary.n}`
         )
       );
+      sMarker(
+        svg,
+        seriesKind(gIdx),
+        laneCenter - (shortName.length * 10.5 * 0.62) / 2 - 9,
+        m.top + plotH + 18,
+        4.2,
+        seriesColor(gIdx)
+      );
 
       // Deterministic smooth quasirandom spread (golden-ratio sequence) capped per group.
       const entries = sampleBuckets.get(gName) || [];
@@ -1749,7 +2123,7 @@
         const px = laneCenter + pointCenterShift + frac * (jitterWidth / 2);
         const py = sy(entry.val);
         const info = `${groupAttr.original_name}=${gName} · Row ${entry.sourceRow}: ${formatAttrLabel(measureAttr)}=${fmtNum(entry.val)}`;
-        appendShapeMarker(svg, "circle-solid", px, py, 3.4, info);
+        appendShapeMarker(svg, seriesKind(gIdx), px, py, 3.4, info, null, seriesColor(gIdx));
       }
 
       if (state.showOverlay) {
@@ -1765,7 +2139,7 @@
               y1: yHi,
               x2: sxPos,
               y2: yLo,
-              stroke: "var(--ink)",
+              stroke: "var(--accent-blue)",
               "stroke-width": "2",
             })
           );
@@ -1775,7 +2149,7 @@
               y1: yHi,
               x2: sxPos + 5,
               y2: yHi,
-              stroke: "var(--ink)",
+              stroke: "var(--accent-blue)",
               "stroke-width": "2",
             })
           );
@@ -1785,7 +2159,7 @@
               y1: yLo,
               x2: sxPos + 5,
               y2: yLo,
-              stroke: "var(--ink)",
+              stroke: "var(--accent-blue)",
               "stroke-width": "2",
             })
           );
@@ -1796,7 +2170,7 @@
             y1: yMean,
             x2: sxPos + 9,
             y2: yMean,
-            stroke: "var(--ink)",
+            stroke: "var(--accent-blue)",
             "stroke-width": "3.2",
           })
         );
@@ -1809,7 +2183,7 @@
       ? `Showing top ${summaryRows.length} of ${totalGroups} groups by count`
       : `${summaryRows.length} groups`;
     const etaNote = etaSquared !== null ? ` · η²=${etaSquared.toFixed(3)}` : "";
-    el.assocFigcaption.textContent = `${nValidTotal} valid observations (${nExcludedTotal} NULL excluded) · ${groupScope}${etaNote}. Points (●) offset beside Mean ± 1 SD.`;
+    el.assocFigcaption.textContent = `${nValidTotal} valid observations (${nExcludedTotal} NULL excluded) · ${groupScope}${etaNote}. Group markers pair color with shape (● □ △ ◇ + ×); Mean ± 1 SD is drawn in blue beside the points.`;
 
     const thead = document.createElement("thead");
     const hr = document.createElement("tr");
@@ -2136,35 +2510,28 @@
         svgEl("polyline", {
           points: polylinePts,
           fill: "none",
-          stroke: "var(--ink)",
-          "stroke-width": "2.25",
+          stroke: seriesColor(sIdx),
+          "stroke-width": "2.5",
           "stroke-dasharray": dash || null,
         })
       );
       const shapeKind = SHAPE_KINDS[sIdx % SHAPE_KINDS.length];
       for (const p of s.points) {
         const info = `${s.name} · ${timeAttr.original_name}=${p.x_label}: mean=${fmtNum(p.mean)} ± ${fmtNum(p.sd)} (n=${p.n})`;
-        appendShapeMarker(svg, shapeKind, sx(p.x), sy(p.mean), 4.5, info);
+        appendShapeMarker(svg, shapeKind, sx(p.x), sy(p.mean), 4.5, info, null, seriesColor(sIdx));
       }
     });
 
     if (seriesList.length > 1) {
-      const legendText = seriesList
-        .map((s, idx) => `${SHAPE_GLYPHS[idx % SHAPE_GLYPHS.length]} ${s.name}`)
-        .join("   ");
-      svg.appendChild(
-        svgEl(
-          "text",
-          {
-            x: m.left + plotW,
-            y: 16,
-            "text-anchor": "end",
-            "font-size": "11",
-            "font-weight": "700",
-            fill: "var(--ink)",
-          },
-          legendText
-        )
+      drawColoredLegend(
+        svg,
+        seriesList.slice(0, SERIES_COUNT).map((ser, idx) => ({
+          kind: seriesKind(idx),
+          color: seriesColor(idx),
+          label: truncateLabel(ser.name, 14),
+        })),
+        m.left + plotW,
+        16
       );
     }
 
@@ -2654,8 +3021,8 @@
         y1: m.top,
         x2: medX,
         y2: m.top + plotH + 6,
-        stroke: "var(--ink)",
-        "stroke-width": "1.75",
+        stroke: "var(--accent-blue)",
+        "stroke-width": "2.5",
         "stroke-dasharray": "4 3",
       })
     );
@@ -2698,7 +3065,7 @@
           "text-anchor": "middle",
           "font-size": "10",
           "font-weight": "700",
-          fill: "var(--ink)",
+          fill: "var(--accent-blue)",
         },
         `med ${fmtNum(medV)}`
       )
@@ -2726,6 +3093,13 @@
       hist.is_censored || nCensored > 0
         ? ` · Censored non-numeric tokens: ${nCensored} (raw TEXT preserved)`
         : "";
+    if (hist.is_censored || nCensored > 0) {
+      sPill(svg, svg.viewBox.baseVal.width - 10, 18, `[<LOD] ${nCensored} censored`, "var(--accent-yellow)", {
+        anchor: "end",
+        size: 10,
+        dash: "3 2",
+      });
+    }
     el.distFigcaption.textContent = `Mean=${fmtNum(ns.mean)}, SD=${fmtNum(ns.stddev)}, Median=${fmtNum(medV)}, IQR=[${fmtNum(ns.p25)}, ${fmtNum(ns.p75)}]${censoredNote}`;
   }
 
@@ -2939,6 +3313,7 @@
     renderAssociationGraph();
     renderDistributionCard();
     renderCompletenessCard();
+    renderRelationalPanel();
   }
 
   // PANEL 2: ATTRIBUTE SCHEMA TABLE
@@ -3018,6 +3393,7 @@
       state.alignPlan = null;
       el.alignPlanSummary.textContent = "Select at least 2 datasets to preview auto-matched columns.";
       clearNode(el.alignSuggestionsList);
+      clearNode(el.alignPlanPreview);
       return;
     }
 
@@ -3032,6 +3408,7 @@
         }),
       });
       state.alignPlan = plan;
+      renderAlignPlanPreview(plan, dsIds);
 
       const aligned = (plan.spec && plan.spec.aligned_attributes) || [];
       const conflicts = plan.unit_conflicts || [];
@@ -3101,6 +3478,7 @@
       }
     } catch (err) {
       state.alignPlan = null;
+      clearNode(el.alignPlanPreview);
       el.alignPlanSummary.textContent = `Preview unavailable: ${err.message}`;
     }
   }
@@ -3133,6 +3511,7 @@
 
     if (!leftId || !rightId || leftId === rightId) {
       state.linkPlan = null;
+      clearNode(el.linkPlanPreview);
       el.linkPlanSummary.textContent = "Choose two different datasets or views to auto-detect join keys.";
       return;
     }
@@ -3157,6 +3536,7 @@
       state.linkPlan = plan;
       const spec = plan.spec;
       const diag = plan.diagnostics;
+      renderLinkPlanPreview(spec && diag ? plan : null);
       if (!spec || !diag) {
         el.linkPlanSummary.textContent = "No matching join key auto-detected. Open options below to select keys manually.";
         return;
@@ -3185,6 +3565,7 @@
       }
     } catch (err) {
       state.linkPlan = null;
+      clearNode(el.linkPlanPreview);
       el.linkPlanSummary.textContent = `No automatic join key detected (${err.message}).`;
     }
   }
@@ -3192,6 +3573,7 @@
   function renderOrganizeBuilders() {
     const ws = state.workspace;
     if (!ws) return;
+    refreshUpset();
 
     // Alignment dataset checkboxes.
     clearNode(el.alignDatasetsList);
@@ -3265,6 +3647,7 @@
 
   el.alignForm.addEventListener("submit", async (evt) => {
     evt.preventDefault();
+    if (state.isLoading) return;
     const dsIds = selectedAlignDatasetIds();
     if (dsIds.length < 2) {
       logError("Select at least 2 datasets to create a combined view.");
@@ -3308,17 +3691,35 @@
         if (customTitle) payload.title = customTitle;
       }
 
-      const data = await apiJson("/api/views/align", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-      });
-      logOk(
-        `Created combined view '${data.descriptor.title}' (${data.descriptor.row_count} rows).`
+      let createdTitle = "";
+      await runBlockingTask(
+        {
+          title: "Materializing combined view",
+          counter: `${dsIds.length} datasets · aligned union`,
+          stage: "Building aligned union view…",
+        },
+        async (ctl) => {
+          ctl.creep(0, 70);
+          const data = await apiJson("/api/views/align", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+          });
+          ctl.stopCreep();
+          logOk(
+            `Created combined view '${data.descriptor.title}' (${data.descriptor.row_count} rows).`
+          );
+          createdTitle = data.descriptor.title;
+          el.alignTitle.value = "";
+          ctl.set(80, "Rendering visibility graphs…", `${data.descriptor.row_count} rows materialized`);
+          ctl.creep(80, 98);
+          await applyWorkspaceUpdate(data.workspace, data.descriptor.target_id);
+          ctl.stopCreep();
+          ctl.set(100, "Done");
+        }
       );
-      el.alignTitle.value = "";
-      await applyWorkspaceUpdate(data.workspace, data.descriptor.target_id);
       selectTab(el.tabs[0]);
+      if (createdTitle) announce(`Created combined view ${createdTitle}.`);
     } catch (err) {
       logError(err.message);
     } finally {
@@ -3328,6 +3729,7 @@
 
   el.linkForm.addEventListener("submit", async (evt) => {
     evt.preventDefault();
+    if (state.isLoading) return;
     const leftId = el.linkLeftId.value;
     const rightId = el.linkRightId.value;
     if (!leftId || !rightId || leftId === rightId) {
@@ -3351,15 +3753,33 @@
         payload.right_keys = [el.linkRightKey.value];
       }
 
-      const data = await apiJson("/api/views/link", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-      });
-      logOk(`Created linked view '${data.descriptor.title}' (${data.descriptor.row_count} rows).`);
-      el.linkTitle.value = "";
-      await applyWorkspaceUpdate(data.workspace, data.descriptor.target_id);
+      let createdTitle = "";
+      await runBlockingTask(
+        {
+          title: "Materializing linked view",
+          counter: `${leftId} ↔ ${rightId} · entity link`,
+          stage: "Joining on matched keys…",
+        },
+        async (ctl) => {
+          ctl.creep(0, 70);
+          const data = await apiJson("/api/views/link", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+          });
+          ctl.stopCreep();
+          logOk(`Created linked view '${data.descriptor.title}' (${data.descriptor.row_count} rows).`);
+          createdTitle = data.descriptor.title;
+          el.linkTitle.value = "";
+          ctl.set(80, "Rendering visibility graphs…", `${data.descriptor.row_count} rows materialized`);
+          ctl.creep(80, 98);
+          await applyWorkspaceUpdate(data.workspace, data.descriptor.target_id);
+          ctl.stopCreep();
+          ctl.set(100, "Done");
+        }
+      );
       selectTab(el.tabs[0]);
+      if (createdTitle) announce(`Created linked view ${createdTitle}.`);
     } catch (err) {
       logError(err.message);
     } finally {
@@ -3491,6 +3911,1479 @@
   el.btnJumpOrganize.addEventListener("click", () => {
     selectTab(el.tabs[2], { moveFocus: true });
   });
+
+  // ---------------------------------------------------------------------------------------------
+  // PRIMARY-COLOR VISUAL AID PRIMITIVES (color is always paired with a marker shape or line style)
+  // ---------------------------------------------------------------------------------------------
+  let svgUidCounter = 0;
+
+  function nextSvgId(prefix) {
+    svgUidCounter += 1;
+    return `${prefix}-${svgUidCounter}`;
+  }
+
+  function seriesIndex(i) {
+    return ((Math.trunc(i) % SERIES_COUNT) + SERIES_COUNT) % SERIES_COUNT;
+  }
+
+  function seriesColor(i) {
+    return `var(--series-${seriesIndex(i) + 1})`;
+  }
+
+  function seriesKind(i) {
+    return SHAPE_KINDS[seriesIndex(i)];
+  }
+
+  function seriesGlyph(i) {
+    return SHAPE_GLYPHS[seriesIndex(i)];
+  }
+
+  function truncateLabel(text, maxLen) {
+    const str = String(text);
+    return str.length > maxLen ? `${str.slice(0, Math.max(1, maxLen - 1))}…` : str;
+  }
+
+  function sText(parent, x, y, text, opts = {}) {
+    return parent.appendChild(
+      svgEl(
+        "text",
+        {
+          x,
+          y,
+          "text-anchor": opts.anchor || "start",
+          "font-size": opts.size || 10.5,
+          "font-weight": opts.bold ? "700" : null,
+          "font-style": opts.italic ? "italic" : null,
+          fill: opts.fill || "var(--ink)",
+        },
+        text
+      )
+    );
+  }
+
+  function sRect(parent, x, y, w, h, opts = {}) {
+    return parent.appendChild(
+      svgEl("rect", {
+        x,
+        y,
+        width: Math.max(0, w),
+        height: Math.max(0, h),
+        fill: opts.fill || "none",
+        stroke: opts.stroke || "none",
+        "stroke-width": opts.sw || 1.5,
+        "stroke-dasharray": opts.dash || null,
+      })
+    );
+  }
+
+  function sLine(parent, x1, y1, x2, y2, opts = {}) {
+    return parent.appendChild(
+      svgEl("line", {
+        x1,
+        y1,
+        x2,
+        y2,
+        stroke: opts.stroke || "var(--ink)",
+        "stroke-width": opts.sw || 1.5,
+        "stroke-dasharray": opts.dash || null,
+      })
+    );
+  }
+
+  // Outlined badge (color on text + border, plus a literal bracket label). Returns rendered width.
+  function sPill(parent, x, y, label, color, opts = {}) {
+    const size = opts.size || 9.5;
+    const w = Math.ceil(label.length * size * 0.62) + 10;
+    const px = opts.anchor === "end" ? x - w : x;
+    sRect(parent, px, y - 11, w, 15, { fill: "var(--surface)", stroke: color, sw: 1.5, dash: opts.dash });
+    sText(parent, px + w / 2, y, label, { anchor: "middle", size, bold: true, fill: color });
+    return w;
+  }
+
+  function sMarker(parent, kind, cx, cy, r, color) {
+    return parent.appendChild(buildMarkerNode(kind, cx, cy, r, color));
+  }
+
+  // Legend row of marker + label items. Right-aligns at xRight; wraps nothing (callers keep items few).
+  function drawColoredLegend(svg, items, xRight, y) {
+    const widths = items.map((it) => 16 + String(it.label).length * 6.4 + 12);
+    let x = xRight - widths.reduce((a, b) => a + b, 0);
+    items.forEach((it, idx) => {
+      sMarker(svg, it.kind, x + 6, y - 4, 4, it.color);
+      sText(svg, x + 16, y, it.label, { size: 10.5, bold: true, fill: it.color });
+      x += widths[idx];
+    });
+  }
+
+  function makeChartSvg(W, H, idPrefix, titleText) {
+    const id = nextSvgId(idPrefix);
+    const svg = svgEl("svg", { viewBox: `0 0 ${W} ${H}`, role: "img", "aria-labelledby": id });
+    svg.appendChild(svgEl("title", { id }, titleText));
+    return svg;
+  }
+
+  function buildDataTableDetails(summaryText, headers, rows) {
+    const details = document.createElement("details");
+    details.className = "data-alt-details";
+    const summary = document.createElement("summary");
+    summary.textContent = summaryText;
+    details.appendChild(summary);
+    const wrap = document.createElement("div");
+    wrap.className = "table-wrapper";
+    wrap.tabIndex = 0;
+    wrap.setAttribute("role", "region");
+    wrap.setAttribute("aria-label", summaryText);
+    const table = document.createElement("table");
+    const thead = document.createElement("thead");
+    const hr = document.createElement("tr");
+    for (const h of headers) {
+      const th = document.createElement("th");
+      th.scope = "col";
+      th.textContent = h;
+      hr.appendChild(th);
+    }
+    thead.appendChild(hr);
+    const tbody = document.createElement("tbody");
+    for (const row of rows) {
+      const tr = document.createElement("tr");
+      row.forEach((val, idx) => {
+        const cell = document.createElement(idx === 0 ? "th" : "td");
+        if (idx === 0) cell.scope = "row";
+        else cell.dataset.label = headers[idx];
+        cell.textContent = val === null || val === undefined ? "--" : String(val);
+        tr.appendChild(cell);
+      });
+      tbody.appendChild(tr);
+    }
+    table.appendChild(thead);
+    table.appendChild(tbody);
+    wrap.appendChild(table);
+    details.appendChild(wrap);
+    return details;
+  }
+
+  function makePill(label, tone, dashed = false) {
+    const span = document.createElement("span");
+    span.className = `pill pill-${tone}${dashed ? " pill-dashed" : ""}`;
+    span.textContent = label;
+    return span;
+  }
+
+  function numOr(value, fallback = 0) {
+    return typeof value === "number" && Number.isFinite(value) ? value : fallback;
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // [03] ENTITY OVERLAP UPSET MATRIX
+  // ---------------------------------------------------------------------------------------------
+  async function refreshUpset() {
+    const ws = state.workspace;
+    state.upsetSeq += 1;
+    const seq = state.upsetSeq;
+    if (!ws || ws.datasets.length < 2) {
+      el.upsetCard.hidden = true;
+      clearNode(el.upsetSvgHost);
+      return;
+    }
+    try {
+      const data = await apiJson("/api/views/upset");
+      if (seq !== state.upsetSeq) return;
+      renderUpsetSvg(data);
+    } catch (err) {
+      if (seq !== state.upsetSeq) return;
+      el.upsetCard.hidden = true;
+      clearNode(el.upsetSvgHost);
+    }
+  }
+
+  function renderUpsetSvg(data) {
+    clearNode(el.upsetSvgHost);
+    el.upsetFigcaption.textContent = "";
+    const dsets = data && Array.isArray(data.datasets) ? data.datasets : [];
+    const inters = ((data && data.intersections) || []).slice(0, 16);
+    if (dsets.length < 2 || inters.length === 0) {
+      el.upsetCard.hidden = true;
+      return;
+    }
+    el.upsetCard.hidden = false;
+    const idxOf = new Map(dsets.map((d, i) => [d.dataset_id, i]));
+    const W = 760;
+    const leftW = 270;
+    const legendH = 26;
+    const barH = 132;
+    const rowH = 28;
+    const matrixTop = legendH + barH + 18;
+    const H = matrixTop + dsets.length * rowH + 14;
+    const colW = Math.min(46, (W - leftW - 20) / inters.length);
+    const maxCount = Math.max(1, ...inters.map((it) => numOr(it.count)));
+    const maxSet = Math.max(1, ...dsets.map((d) => numOr(d.distinct_entities)));
+
+    const svg = makeChartSvg(
+      W,
+      H,
+      "upset-title",
+      `Entity overlap UpSet matrix across ${dsets.length} datasets with ${inters.length} intersections`
+    );
+
+    // Legend.
+    sRect(svg, 8, 6, 12, 12, { fill: "var(--accent-blue)", stroke: "var(--accent-blue)" });
+    sText(svg, 26, 16, "shared by 2+ datasets", { size: 10.5, bold: true, fill: "var(--accent-blue)" });
+    sRect(svg, 196, 6, 12, 12, {
+      fill: "var(--accent-yellow-fill)",
+      stroke: "var(--accent-yellow)",
+      dash: "3 2",
+    });
+    sText(svg, 214, 16, "◇ single-dataset orphan cohort", {
+      size: 10.5,
+      bold: true,
+      fill: "var(--accent-yellow)",
+    });
+
+    // Row stripes + dataset names + set-size bars.
+    dsets.forEach((d, j) => {
+      const yTop = matrixTop + j * rowH;
+      const yMid = yTop + rowH / 2;
+      if (j % 2 === 0) sRect(svg, 0, yTop, W, rowH, { fill: "var(--surface-alt)" });
+      sMarker(svg, seriesKind(j), 14, yMid, 4.5, seriesColor(j));
+      sText(svg, 26, yMid + 4, truncateLabel(d.name, 15), { size: 10.5, bold: true });
+      const barW = (numOr(d.distinct_entities) / maxSet) * 90;
+      sRect(svg, 134, yMid - 6, barW, 12, { fill: seriesColor(j), stroke: seriesColor(j) });
+      sText(svg, 134 + barW + 5, yMid + 4, String(numOr(d.distinct_entities)), {
+        size: 10,
+        fill: "var(--ink)",
+      });
+    });
+    sLine(svg, leftW - 6, legendH, leftW - 6, matrixTop + dsets.length * rowH, {
+      stroke: "var(--border-subtle)",
+      sw: 1,
+    });
+
+    // Intersection bars, count labels, membership dots.
+    inters.forEach((it, i) => {
+      const cx = leftW + i * colW + colW / 2;
+      const orphan = numOr(it.degree, (it.dataset_ids || []).length) === 1;
+      const bw = Math.max(8, colW * 0.6);
+      const bh = (numOr(it.count) / maxCount) * (barH - 20);
+      const by = legendH + barH - bh;
+      sRect(svg, cx - bw / 2, by, bw, bh, {
+        fill: orphan ? "var(--accent-yellow-fill)" : "var(--accent-blue)",
+        stroke: orphan ? "var(--accent-yellow)" : "var(--accent-blue)",
+        sw: 1.75,
+        dash: orphan ? "3 2" : null,
+      });
+      sText(svg, cx, Math.max(legendH + 10, by - 4), String(numOr(it.count)), {
+        anchor: "middle",
+        size: 10,
+        bold: true,
+        fill: orphan ? "var(--accent-yellow)" : "var(--accent-blue)",
+      });
+
+      const members = (it.dataset_ids || []).map((id) => idxOf.get(id)).filter((v) => v !== undefined);
+      const memberSet = new Set(members);
+      if (members.length >= 2) {
+        const yMin = matrixTop + Math.min(...members) * rowH + rowH / 2;
+        const yMax = matrixTop + Math.max(...members) * rowH + rowH / 2;
+        sLine(svg, cx, yMin, cx, yMax, { stroke: "var(--accent-blue)", sw: 3 });
+      }
+      dsets.forEach((_, j) => {
+        const cy = matrixTop + j * rowH + rowH / 2;
+        if (!memberSet.has(j)) {
+          svg.appendChild(
+            svgEl("circle", {
+              cx,
+              cy,
+              r: 4,
+              fill: "var(--surface)",
+              stroke: "var(--border-subtle)",
+              "stroke-width": 1.25,
+            })
+          );
+        } else if (orphan) {
+          const d = 7;
+          svg.appendChild(
+            svgEl("polygon", {
+              points: `${cx},${cy - d} ${cx + d},${cy} ${cx},${cy + d} ${cx - d},${cy}`,
+              fill: "var(--accent-yellow-fill)",
+              stroke: "var(--accent-yellow)",
+              "stroke-width": 1.75,
+            })
+          );
+        } else {
+          svg.appendChild(
+            svgEl("circle", {
+              cx,
+              cy,
+              r: 6,
+              fill: "var(--accent-blue)",
+              stroke: "var(--surface)",
+              "stroke-width": 1.25,
+            })
+          );
+        }
+      });
+    });
+
+    el.upsetSvgHost.appendChild(svg);
+
+    const nameOf = (id) => {
+      const d = dsets[idxOf.get(id)];
+      return d ? d.name : id;
+    };
+    el.upsetSvgHost.appendChild(
+      buildDataTableDetails(
+        "View UpSet intersection table",
+        ["Intersection", "Degree", "Entities", "Sample entities"],
+        inters.map((it) => [
+          (it.dataset_ids || []).map(nameOf).join(" ∩ "),
+          numOr(it.degree, (it.dataset_ids || []).length),
+          numOr(it.count),
+          (it.sample_entities || []).slice(0, 5).join(", ") || "--",
+        ])
+      )
+    );
+
+    const keyCols = dsets.map((d) => `${d.name}.${d.key_column}`).join(", ");
+    el.upsetMeta.textContent = `${numOr(data.total_union_entities)} distinct entities · ${data.match_mode || "exact"} match`;
+    el.upsetFigcaption.textContent = `Entity keys compared (${data.match_mode || "exact"} matching): ${keyCols}. Bars count entities in exactly that dataset combination; yellow dashed bars are entities seen in a single dataset only.`;
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // SCHEMA & UNIT COVERAGE MATRIX (used by [03] Combine preview and the [01] aligned-view strip)
+  // ---------------------------------------------------------------------------------------------
+  function buildClientSchemaMatrix(plan, dsIds) {
+    const ws = state.workspace;
+    if (!ws || !plan) return null;
+    const dsList = dsIds.map((id) => ws.datasets.find((d) => d.dataset_id === id)).filter(Boolean);
+    if (dsList.length === 0) return null;
+    const findAttr = (ds, col) =>
+      col ? ds.attributes.find((a) => a.column_name === col || a.original_name === col) || null : null;
+    const makeCell = (ds, col) => {
+      const a = findAttr(ds, col);
+      if (!a) {
+        return {
+          source_column: col || null,
+          present: false,
+          coverage_ratio: 0,
+          sqlite_type: null,
+          unit: null,
+          n_censored: 0,
+        };
+      }
+      return {
+        source_column: a.original_name,
+        present: true,
+        coverage_ratio: a.n_total > 0 ? a.n_non_null / a.n_total : 0,
+        sqlite_type: a.sqlite_type,
+        unit: (a.unit_hint && a.unit_hint.normalized_unit) || null,
+        n_censored: a.n_censored || 0,
+      };
+    };
+    const conflicts = new Set((plan.unit_conflicts || []).map((c) => c.concept_name));
+    const rows = [];
+    for (const item of (plan.spec && plan.spec.aligned_attributes) || []) {
+      const cells = {};
+      const types = new Set();
+      let hasCensored = false;
+      let unit = null;
+      for (const ds of dsList) {
+        const cell = makeCell(ds, (item.sources || {})[ds.dataset_id]);
+        cells[ds.dataset_id] = cell;
+        if (cell.sqlite_type) types.add(cell.sqlite_type);
+        if (cell.n_censored > 0) hasCensored = true;
+        if (cell.unit && !unit) unit = cell.unit;
+      }
+      rows.push({
+        concept_name: item.concept_name,
+        is_aligned: true,
+        is_exclusive: false,
+        unit_conflict: conflicts.has(item.concept_name),
+        type_promoted: types.size > 1,
+        has_censored: hasCensored,
+        resolved_type: Array.from(types).join("/"),
+        resolved_unit: unit,
+        cells,
+      });
+    }
+    for (const ds of dsList) {
+      for (const col of (plan.unmapped_attributes || {})[ds.dataset_id] || []) {
+        const cells = {};
+        for (const other of dsList) {
+          cells[other.dataset_id] = other === ds ? makeCell(ds, col) : makeCell(other, null);
+        }
+        const own = cells[ds.dataset_id];
+        rows.push({
+          concept_name: own.source_column || col,
+          is_aligned: false,
+          is_exclusive: true,
+          unit_conflict: false,
+          type_promoted: false,
+          has_censored: own.n_censored > 0,
+          resolved_type: own.sqlite_type || "",
+          resolved_unit: own.unit,
+          cells,
+        });
+      }
+    }
+    return {
+      datasets: dsList.map((d) => ({ dataset_id: d.dataset_id, name: d.name, row_count: d.row_count })),
+      rows,
+    };
+  }
+
+  function renderSchemaMatrixSvg(host, matrix, opts = {}) {
+    const dsets = (matrix && matrix.datasets) || [];
+    const allRows = (matrix && matrix.rows) || [];
+    if (dsets.length === 0 || allRows.length === 0) {
+      const p = document.createElement("p");
+      p.className = "empty-inline";
+      p.textContent = "No schema coverage to display for this selection.";
+      host.appendChild(p);
+      return;
+    }
+    const compact = Boolean(opts.compact);
+    const maxRows = opts.maxRows || 18;
+    const rows = allRows.slice(0, maxRows);
+    const hiddenRows = allRows.length - rows.length;
+    const W = 760;
+    const labelW = compact ? 160 : 190;
+    const K = dsets.length;
+    const flagsW = 150;
+    const cellW = Math.max(46, (W - labelW - flagsW - 8) / K);
+    const rowH = compact ? 21 : 26;
+    const headerH = 46;
+    const bandH = 18;
+
+    const layout = [];
+    let y = headerH;
+    let lastGroup = null;
+    for (const row of rows) {
+      const group = row.is_exclusive ? "exclusive" : "aligned";
+      if (group !== lastGroup && (group === "exclusive" || layout.length === 0)) {
+        layout.push({ type: "band", y, group });
+        y += bandH;
+      }
+      lastGroup = group;
+      layout.push({ type: "row", y, row });
+      y += rowH;
+    }
+    const legendY = y + (hiddenRows > 0 ? 16 : 0) + 20;
+    const H = legendY + 8;
+
+    const svg = makeChartSvg(
+      W,
+      H,
+      "schema-matrix-title",
+      `Schema and unit coverage matrix: ${allRows.length} concepts across ${K} datasets`
+    );
+
+    dsets.forEach((d, j) => {
+      const x0 = labelW + j * cellW;
+      sMarker(svg, seriesKind(j), x0 + 8, 14, 4.5, seriesColor(j));
+      sText(svg, x0 + 17, 18, truncateLabel(d.name, Math.max(5, Math.floor((cellW - 18) / 6.2))), {
+        size: 10,
+        bold: true,
+        fill: seriesColor(j),
+      });
+      sText(svg, x0 + 4, 34, `${numOr(d.row_count)} rows`, { size: 9.5, fill: "var(--ink-muted)" });
+    });
+    sText(svg, 6, 18, "CONCEPT / COLUMN", { size: 10, bold: true });
+    sText(svg, labelW + K * cellW + 8, 18, "FLAGS", { size: 10, bold: true });
+    sLine(svg, 0, headerH - 6, W, headerH - 6, { stroke: "var(--border)", sw: 1.5 });
+
+    for (const item of layout) {
+      if (item.type === "band") {
+        const txt =
+          item.group === "exclusive"
+            ? "MACHINE-EXCLUSIVE COLUMNS (preserved, never merged)"
+            : "ALIGNED CONCEPTS";
+        sText(svg, 6, item.y + 12, txt, { size: 9.5, bold: true, fill: "var(--ink-muted)" });
+        continue;
+      }
+      const row = item.row;
+      const yTop = item.y;
+      const yMid = yTop + rowH / 2;
+      sText(svg, 6, yMid + 4, truncateLabel(row.concept_name, compact ? 22 : 26), {
+        size: 10.5,
+        bold: !row.is_exclusive,
+        italic: row.is_exclusive,
+      });
+      dsets.forEach((d, j) => {
+        const cell = (row.cells || {})[d.dataset_id] || { present: false, coverage_ratio: 0 };
+        const x0 = labelW + j * cellW + 3;
+        const trackW = cellW - 8;
+        const g = svgEl("g");
+        const pct = Math.round(numOr(cell.coverage_ratio) * 100);
+        const tip = cell.present
+          ? `${row.concept_name} · ${d.name}: ${cell.source_column || "?"} (${cell.sqlite_type || "?"}${cell.unit ? `, ${cell.unit}` : ""}) ${pct}% non-NULL`
+          : `${row.concept_name} · ${d.name}: not present (0%)`;
+        g.appendChild(svgEl("title", {}, tip));
+        if (cell.present && pct > 0) {
+          sRect(g, x0, yTop + 4, trackW, rowH - 8, { fill: "var(--surface)", stroke: "var(--border-subtle)", sw: 1 });
+          sRect(g, x0, yTop + 4, (trackW * pct) / 100, rowH - 8, { fill: "var(--accent-blue)" });
+          const label = compact ? `${pct}%` : `${pct}%`;
+          const t = sText(g, x0 + trackW / 2, yMid + 3.5, label, {
+            anchor: "middle",
+            size: 9.5,
+            bold: true,
+          });
+          t.setAttribute("stroke", "var(--surface)");
+          t.setAttribute("stroke-width", "3");
+          t.setAttribute("paint-order", "stroke");
+        } else {
+          sRect(g, x0, yTop + 4, trackW, rowH - 8, {
+            fill: "none",
+            stroke: "var(--ink-muted)",
+            sw: 1.25,
+            dash: "4 3",
+          });
+          sText(g, x0 + trackW / 2, yMid + 3.5, cell.present ? "0% (all NULL)" : "— 0%", {
+            anchor: "middle",
+            size: 9,
+            fill: "var(--ink-muted)",
+          });
+        }
+        svg.appendChild(g);
+      });
+
+      let fx = labelW + K * cellW + 8;
+      if (row.unit_conflict) fx += sPill(svg, fx, yMid + 4, "[UNIT !]", "var(--accent-red)") + 4;
+      if (row.type_promoted) fx += sPill(svg, fx, yMid + 4, "[TYPE ↑]", "var(--accent-yellow)") + 4;
+      if (row.has_censored) fx += sPill(svg, fx, yMid + 4, "[<LOD]", "var(--accent-yellow)") + 4;
+      if (row.is_exclusive) {
+        sPill(svg, fx, yMid + 4, "[EXCL]", "var(--ink-muted)", { dash: "3 2" });
+      }
+      sLine(svg, 0, yTop + rowH, W, yTop + rowH, { stroke: "var(--border-subtle)", sw: 0.5 });
+    }
+
+    if (hiddenRows > 0) {
+      sText(svg, 6, legendY - 16, `+ ${hiddenRows} more concepts (see the table below)`, {
+        size: 10,
+        italic: true,
+        fill: "var(--ink-muted)",
+      });
+    }
+    let lx = 6;
+    sRect(svg, lx, legendY - 9, 14, 9, { fill: "var(--accent-blue)" });
+    sText(svg, lx + 19, legendY, "non-NULL coverage", { size: 9.5, fill: "var(--ink)" });
+    lx += 130;
+    sRect(svg, lx, legendY - 9, 14, 9, { stroke: "var(--ink-muted)", sw: 1.25, dash: "4 3" });
+    sText(svg, lx + 19, legendY, "0% = not present", { size: 9.5, fill: "var(--ink)" });
+    lx += 130;
+    lx += sPill(svg, lx, legendY, "[UNIT !]", "var(--accent-red)", { size: 9 }) + 6;
+    lx += sPill(svg, lx, legendY, "[TYPE ↑]", "var(--accent-yellow)", { size: 9 }) + 6;
+    sPill(svg, lx, legendY, "[<LOD]", "var(--accent-yellow)", { size: 9 });
+
+    host.appendChild(svg);
+    host.appendChild(
+      buildDataTableDetails(
+        "View schema coverage table",
+        ["Concept / column", "Kind", ...dsets.map((d) => d.name), "Flags"],
+        allRows.map((row) => [
+          row.concept_name,
+          row.is_exclusive ? "machine-exclusive" : "aligned",
+          ...dsets.map((d) => {
+            const cell = (row.cells || {})[d.dataset_id];
+            if (!cell || !cell.present) return "absent (0%)";
+            return `${cell.source_column || "?"} · ${Math.round(numOr(cell.coverage_ratio) * 100)}%${cell.unit ? ` · ${cell.unit}` : ""}`;
+          }),
+          [
+            row.unit_conflict ? "UNIT !" : "",
+            row.type_promoted ? "TYPE ↑" : "",
+            row.has_censored ? "<LOD" : "",
+          ]
+            .filter(Boolean)
+            .join(" ") || "none",
+        ])
+      )
+    );
+  }
+
+  function renderAlignPlanPreview(plan, dsIds) {
+    clearNode(el.alignPlanPreview);
+    if (!plan) return;
+    const matrix = plan.schema_matrix || buildClientSchemaMatrix(plan, dsIds);
+    if (!matrix || !matrix.rows || matrix.rows.length === 0) return;
+    const host = document.createElement("div");
+    host.className = "svg-host";
+    renderSchemaMatrixSvg(host, matrix, { compact: false, maxRows: 16 });
+    el.alignPlanPreview.appendChild(host);
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // BIPARTITE KEY-MATCH & FAN-OUT ACCOUNTING
+  // ---------------------------------------------------------------------------------------------
+  function normalizeLinkDiagnostics(diag) {
+    const leftRows = numOr(diag.left_rows);
+    const matched = numOr(diag.left_matched_rows);
+    const nullKeys = numOr(diag.left_null_key_rows);
+    const nonNullUnmatched =
+      diag.left_non_null_unmatched_rows === undefined || diag.left_non_null_unmatched_rows === null
+        ? Math.max(0, numOr(diag.left_unmatched_rows) - nullKeys)
+        : numOr(diag.left_non_null_unmatched_rows);
+    return {
+      leftRows,
+      matched,
+      nullKeys,
+      nonNullUnmatched,
+      rightMatchedKeys: numOr(diag.right_matched_keys),
+      rightOrphanKeys: numOr(diag.right_unmatched_keys),
+      rightNullKeyRows: numOr(diag.right_null_key_rows),
+      rightDistinct: numOr(diag.right_distinct_keys),
+      resultRows: numOr(diag.result_rows),
+      cardinality: diag.cardinality || "1:1",
+      multiplier:
+        typeof diag.row_multiplier === "number" && Number.isFinite(diag.row_multiplier)
+          ? diag.row_multiplier
+          : leftRows > 0
+            ? numOr(diag.result_rows) / leftRows
+            : 1,
+      buckets: diag.multiplicity_buckets || null,
+      breakdown: diag.key_match_breakdown || null,
+      sampleLeft: diag.sample_unmatched_left_keys || [],
+      sampleRight: diag.sample_unmatched_right_keys || [],
+    };
+  }
+
+  function drawSegmentedBar(svg, x, y, w, h, segments, total) {
+    let cx = x;
+    const safeTotal = Math.max(1, total);
+    const placed = [];
+    for (const seg of segments) {
+      const sw = (seg.value / safeTotal) * w;
+      if (sw <= 0) continue;
+      sRect(svg, cx, y, sw, h, {
+        fill: seg.fill,
+        stroke: seg.stroke,
+        sw: 1.5,
+        dash: seg.dash || null,
+      });
+      placed.push({ x0: cx, x1: cx + sw, seg });
+      cx += sw;
+    }
+    sRect(svg, x, y, w, h, { stroke: "var(--ink)", sw: 1.5 });
+    return placed;
+  }
+
+  function renderLinkAccountingSvg(host, rawDiag, opts = {}) {
+    const compact = Boolean(opts.compact);
+    const d = normalizeLinkDiagnostics(rawDiag);
+    const W = 760;
+    const barX = 150;
+    const barW = W - barX - 16;
+    const barH = 22;
+    const leftY = 34;
+    const rightY = compact ? 84 : 98;
+    const gaugeY = rightY + 62;
+    const bucketsPresent = !compact && d.buckets && Object.keys(d.buckets).length > 0;
+    const breakdownPresent = !compact && d.breakdown && Object.keys(d.breakdown).length > 0;
+    const H = compact ? gaugeY + 44 : gaugeY + 130 + (breakdownPresent ? 84 : 0);
+
+    const svg = makeChartSvg(
+      W,
+      H,
+      "link-account-title",
+      `Key match accounting: ${d.matched} of ${d.leftRows} left rows matched, row multiplier ${d.multiplier.toFixed(2)}x, cardinality ${d.cardinality}`
+    );
+
+    const pctOf = (v, tot) => (tot > 0 ? `${Math.round((v / tot) * 100)}%` : "0%");
+    sText(svg, 6, leftY + 15, "LEFT ROWS", { size: 10.5, bold: true });
+    sText(svg, 6, leftY + 28, `n=${d.leftRows}`, { size: 9.5, fill: "var(--ink-muted)" });
+    const leftSegs = drawSegmentedBar(
+      svg,
+      barX,
+      leftY,
+      barW,
+      barH,
+      [
+        { value: d.matched, fill: "var(--accent-blue)", stroke: "var(--accent-blue)" },
+        { value: d.nonNullUnmatched, fill: "var(--accent-red)", stroke: "var(--accent-red)" },
+        {
+          value: d.nullKeys,
+          fill: "var(--accent-yellow-fill)",
+          stroke: "var(--accent-yellow)",
+          dash: "3 2",
+        },
+      ],
+      Math.max(d.leftRows, d.matched + d.nonNullUnmatched + d.nullKeys)
+    );
+
+    const rightTotal = d.rightMatchedKeys + d.rightOrphanKeys + d.rightNullKeyRows;
+    sText(svg, 6, rightY + 15, "RIGHT KEYS", { size: 10.5, bold: true });
+    sText(svg, 6, rightY + 28, `${d.rightDistinct} distinct`, { size: 9.5, fill: "var(--ink-muted)" });
+    const rightSegs = drawSegmentedBar(
+      svg,
+      barX,
+      rightY,
+      barW,
+      barH,
+      [
+        { value: d.rightMatchedKeys, fill: "var(--accent-blue)", stroke: "var(--accent-blue)" },
+        { value: d.rightOrphanKeys, fill: "var(--accent-red)", stroke: "var(--accent-red)" },
+        {
+          value: d.rightNullKeyRows,
+          fill: "var(--accent-yellow-fill)",
+          stroke: "var(--accent-yellow)",
+          dash: "3 2",
+        },
+      ],
+      rightTotal
+    );
+
+    // Hollow ribbon connecting the matched left span to the matched right span (bipartite links).
+    const lm = leftSegs.find((s) => s.seg.fill === "var(--accent-blue)");
+    const rm = rightSegs.find((s) => s.seg.fill === "var(--accent-blue)");
+    if (lm && rm) {
+      const y1 = leftY + barH;
+      const y2 = rightY;
+      const mid = (y1 + y2) / 2;
+      for (const [xa, xb] of [
+        [lm.x0, rm.x0],
+        [lm.x1, rm.x1],
+      ]) {
+        svg.appendChild(
+          svgEl("path", {
+            d: `M${xa} ${y1} C${xa} ${mid} ${xb} ${mid} ${xb} ${y2}`,
+            fill: "none",
+            stroke: "var(--accent-blue)",
+            "stroke-width": 2,
+            "stroke-dasharray": "5 3",
+          })
+        );
+      }
+    }
+
+    // Legends (marker + label + count so color is never the only cue).
+    const leftLegendY = leftY - 8;
+    drawColoredLegend(
+      svg,
+      [
+        { kind: "circle-solid", color: "var(--accent-blue)", label: `Matched ${d.matched} (${pctOf(d.matched, d.leftRows)})` },
+        { kind: "triangle-hollow", color: "var(--accent-red)", label: `Non-Null Orphans ${d.nonNullUnmatched}` },
+        { kind: "square-hollow", color: "var(--accent-yellow)", label: `NULL Keys ${d.nullKeys}` },
+      ],
+      W - 8,
+      leftLegendY
+    );
+    drawColoredLegend(
+      svg,
+      [
+        { kind: "circle-solid", color: "var(--accent-blue)", label: `Matched Keys ${d.rightMatchedKeys}` },
+        { kind: "triangle-hollow", color: "var(--accent-red)", label: `Orphan Keys ${d.rightOrphanKeys}` },
+        { kind: "square-hollow", color: "var(--accent-yellow)", label: `NULL-Key Rows ${d.rightNullKeyRows}` },
+      ],
+      W - 8,
+      rightY + barH + 16
+    );
+
+    // Cardinality & row-multiplier gauge.
+    const blocked = d.cardinality === "M:N" && !(el.linkAllowMn && el.linkAllowMn.checked);
+    const fan = d.cardinality === "1:N" || d.multiplier > 1.0005;
+    let tone = "var(--accent-blue)";
+    let tag = `[${d.cardinality}]`;
+    if (d.cardinality === "M:N") {
+      tone = "var(--accent-red)";
+      tag = blocked ? "[M:N BLOCKED]" : "[M:N ALLOWED]";
+    } else if (fan) {
+      tone = "var(--accent-yellow)";
+      tag = `[${d.cardinality === "N:1" ? "N:1" : "1:N"} FAN-OUT]`;
+    }
+    sText(svg, 6, gaugeY + 6, "ROW MULTIPLIER", { size: 10.5, bold: true });
+    sText(svg, 6, gaugeY + 24, `${d.multiplier.toFixed(2)}x ${tag}`, { size: 13, bold: true, fill: tone });
+    sText(svg, 6, gaugeY + 38, `${d.leftRows} → ${d.resultRows} rows`, {
+      size: 9.5,
+      fill: "var(--ink-muted)",
+    });
+    const gaugeX = barX;
+    const gaugeW = compact ? 300 : 230;
+    const maxScale = Math.max(2, Math.ceil(d.multiplier * 1.15));
+    sRect(svg, gaugeX, gaugeY + 10, gaugeW, 12, { fill: "var(--surface)", stroke: "var(--ink)", sw: 1.5 });
+    const fillW = Math.min(gaugeW, (d.multiplier / maxScale) * gaugeW);
+    sRect(svg, gaugeX, gaugeY + 10, fillW, 12, { fill: tone, stroke: tone });
+    const oneX = gaugeX + (1 / maxScale) * gaugeW;
+    sLine(svg, oneX, gaugeY + 5, oneX, gaugeY + 27, { stroke: "var(--ink)", sw: 2, dash: "3 2" });
+    sText(svg, oneX, gaugeY + 38, "1.00x", { anchor: "middle", size: 9, fill: "var(--ink)" });
+    sText(svg, gaugeX + gaugeW, gaugeY + 38, `${maxScale}x`, { anchor: "end", size: 9, fill: "var(--ink-muted)" });
+
+    if (bucketsPresent) {
+      const defs = [
+        ["0", "0x", "none"],
+        ["1", "1x", "blue"],
+        ["2", "2x", "yellow"],
+        ["3_5", "3-5x", "yellow"],
+        ["6_plus", "6+x", "yellow"],
+      ];
+      const bx0 = 450;
+      const bw = 40;
+      const chartH = 48;
+      const maxB = Math.max(1, ...defs.map(([k]) => numOr(d.buckets[k])));
+      sText(svg, bx0 - 6, gaugeY - 8, "LEFT ROWS BY MATCH COUNT", { size: 9.5, bold: true });
+      defs.forEach(([key, label, tone2], i) => {
+        const val = numOr(d.buckets[key]);
+        const h = (val / maxB) * chartH;
+        const x = bx0 + i * (bw + 10);
+        const base = gaugeY + 14 + chartH;
+        const color = tone2 === "blue" ? "var(--accent-blue)" : "var(--accent-yellow)";
+        sRect(svg, x, base - h, bw, h, {
+          fill: tone2 === "none" ? "var(--surface)" : tone2 === "blue" ? color : "var(--accent-yellow-fill)",
+          stroke: tone2 === "none" ? "var(--ink-muted)" : color,
+          sw: 1.75,
+          dash: tone2 === "none" ? "4 3" : tone2 === "yellow" ? "3 2" : null,
+        });
+        sText(svg, x + bw / 2, base - h - 4, String(val), { anchor: "middle", size: 9.5, bold: true });
+        sText(svg, x + bw / 2, base + 13, label, { anchor: "middle", size: 9.5, bold: true });
+      });
+    }
+
+    if (breakdownPresent) {
+      const by = gaugeY + 92;
+      sText(svg, 6, by, "KEY MATCH MODE (matched left rows)", { size: 10.5, bold: true });
+      const modes = [
+        ["exact", "Exact", "circle-solid"],
+        ["normalized", "Trim/Case", "square-hollow"],
+        ["canonical", "Canonical", "triangle-hollow"],
+      ];
+      const maxM = Math.max(1, ...modes.map(([k]) => numOr(d.breakdown[k])));
+      modes.forEach(([key, label, kind], i) => {
+        const yy = by + 14 + i * 20;
+        const val = numOr(d.breakdown[key]);
+        sMarker(svg, kind, 14, yy + 6, 4.5, "var(--accent-blue)");
+        sText(svg, 26, yy + 10, label, { size: 10, bold: true });
+        sRect(svg, barX, yy, (val / maxM) * (barW - 90), 12, {
+          fill: "var(--accent-blue)",
+          stroke: "var(--accent-blue)",
+          dash: i === 0 ? null : i === 1 ? "6 2" : "2 2",
+        });
+        sText(svg, barX + (val / maxM) * (barW - 90) + 6, yy + 10, String(val), { size: 10, bold: true });
+      });
+    }
+
+    host.appendChild(svg);
+
+    const notes = [];
+    if (d.sampleLeft.length > 0) notes.push(`Sample unmatched left keys: ${d.sampleLeft.slice(0, 8).join(", ")}`);
+    if (d.sampleRight.length > 0) notes.push(`Sample orphan right keys: ${d.sampleRight.slice(0, 8).join(", ")}`);
+    for (const note of notes) {
+      const p = document.createElement("p");
+      p.className = "diag-note";
+      p.appendChild(makePill(note.startsWith("Sample unmatched left") ? "[ORPHAN L]" : "[ORPHAN R]", "red"));
+      p.appendChild(document.createTextNode(note.replace(/^[^:]+: /, "")));
+      host.appendChild(p);
+    }
+  }
+
+  function renderLinkPlanPreview(plan) {
+    clearNode(el.linkPlanPreview);
+    if (!plan || !plan.diagnostics) return;
+    const host = document.createElement("div");
+    host.className = "svg-host";
+    renderLinkAccountingSvg(host, plan.diagnostics, { compact: false });
+    el.linkPlanPreview.appendChild(host);
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // [01] RELATIONAL DIAGNOSTICS & PROVENANCE PANEL (aligned_union / entity_link views)
+  // ---------------------------------------------------------------------------------------------
+  function normalizeVisibilityPayload(vis) {
+    const crossFirst = (list) =>
+      (list || [])
+        .map((item, idx) => ({ item, idx }))
+        .sort((a, b) => Number(Boolean(b.item.is_cross_link)) - Number(Boolean(a.item.is_cross_link)) || a.idx - b.idx)
+        .map((entry) => entry.item);
+    if (vis.descriptor && vis.descriptor.kind === "entity_link") {
+      vis.grouped_associations = crossFirst(vis.grouped_associations);
+      vis.numeric_associations = crossFirst(vis.numeric_associations);
+    }
+  }
+
+  function makeSection(titleText) {
+    const section = document.createElement("section");
+    section.className = "diag-section";
+    const h3 = document.createElement("h3");
+    h3.className = "sub-heading";
+    h3.textContent = titleText;
+    section.appendChild(h3);
+    return section;
+  }
+
+  function makeSvgHost() {
+    const host = document.createElement("div");
+    host.className = "svg-host";
+    return host;
+  }
+
+  function makeCaption(text) {
+    const p = document.createElement("p");
+    p.className = "figure-caption";
+    p.textContent = text;
+    return p;
+  }
+
+  function makeLabeledSelect(idBase, labelText, options, selected, onChange) {
+    const wrap = document.createElement("div");
+    wrap.className = "field-stack";
+    const id = nextSvgId(idBase);
+    const label = document.createElement("label");
+    label.htmlFor = id;
+    label.textContent = labelText;
+    const select = document.createElement("select");
+    select.id = id;
+    populateSelect(select, options, selected);
+    select.addEventListener("change", () => onChange(select.value));
+    wrap.appendChild(label);
+    wrap.appendChild(select);
+    return wrap;
+  }
+
+  function renderRelationalPanel() {
+    clearNode(el.relationalBody);
+    const vis = state.visibility;
+    const kind = vis && vis.descriptor ? vis.descriptor.kind : null;
+    const ad = vis ? vis.alignment_diagnostics : null;
+    const ld = vis ? vis.linkage_diagnostics : null;
+
+    if (kind === "aligned_union" && ad) {
+      el.relationalCard.hidden = false;
+      el.relationalMeta.textContent = `ALIGNED UNION · ${(ad.sources || []).length} sources`;
+      renderAlignedDiagnostics(vis, ad);
+    } else if (kind === "entity_link" && ld) {
+      el.relationalCard.hidden = false;
+      el.relationalMeta.textContent = `ENTITY LINK · ${ld.diagnostics ? ld.diagnostics.cardinality : "--"}`;
+      renderLinkedDiagnostics(vis, ld);
+    } else {
+      el.relationalCard.hidden = true;
+    }
+  }
+
+  function renderAlignedDiagnostics(vis, ad) {
+    const sources = ad.sources || [];
+
+    // 1. Compact schema coverage strip.
+    const s1 = makeSection("Schema Coverage by Source");
+    const h1 = makeSvgHost();
+    if (ad.schema_matrix) {
+      renderSchemaMatrixSvg(h1, ad.schema_matrix, { compact: true, maxRows: 10 });
+    } else {
+      h1.appendChild(makeCaption("Schema matrix unavailable for this view."));
+    }
+    s1.appendChild(h1);
+    el.relationalBody.appendChild(s1);
+
+    // 2. SuperPlot source-stratified distribution lanes.
+    const s2 = makeSection("SuperPlot · Source-Stratified Distribution Lanes");
+    const measures = Object.entries(ad.per_measure_sources || {})
+      .filter(([, entry]) => entry && Array.isArray(entry.sources) && entry.sources.length > 0)
+      .sort((a, b) => numOr(b[1].max_standardized_shift) - numOr(a[1].max_standardized_shift));
+    if (measures.length === 0) {
+      s2.appendChild(makeCaption("No numeric measure is shared across sources."));
+    } else {
+      if (!measures.some(([name]) => name === state.relMeasure)) state.relMeasure = measures[0][0];
+      const attrByCol = new Map(allAttributesOf(vis.descriptor).map((a) => [a.column_name, a]));
+      const labelOf = (col) => (attrByCol.has(col) ? formatAttrLabel(attrByCol.get(col)) : col);
+      const laneHost = makeSvgHost();
+      const laneNote = document.createElement("div");
+      const draw = () => {
+        clearNode(laneHost);
+        clearNode(laneNote);
+        const entry = (ad.per_measure_sources || {})[state.relMeasure];
+        if (entry) renderSuperPlotSvg(laneHost, laneNote, labelOf(state.relMeasure), entry);
+      };
+      const controls = document.createElement("div");
+      controls.className = "diag-controls";
+      controls.appendChild(
+        makeLabeledSelect(
+          "rel-measure",
+          "Measure (sorted by largest source shift)",
+          measures.map(([name, entry]) => ({
+            value: name,
+            label: `${labelOf(name)}${entry.scale_shift_warning ? " [SCALE SHIFT]" : ""}`,
+          })),
+          state.relMeasure,
+          (value) => {
+            state.relMeasure = value;
+            draw();
+          }
+        )
+      );
+      s2.appendChild(controls);
+      s2.appendChild(laneNote);
+      s2.appendChild(laneHost);
+      draw();
+    }
+    el.relationalBody.appendChild(s2);
+
+    // 3. Per-source scatter & Simpson's paradox overlay.
+    const s3 = makeSection("Per-Source Scatter & Simpson's Paradox Overlay");
+    const assocs = (vis.numeric_associations || [])
+      .filter((a) => Array.isArray(a.source_trends) && a.source_trends.length > 0)
+      .sort((a, b) => Number(Boolean(b.simpson_paradox)) - Number(Boolean(a.simpson_paradox)));
+    if (assocs.length === 0) {
+      s3.appendChild(makeCaption("No numeric pair has per-source trends (needs 2+ sources with paired values)."));
+    } else {
+      const keyOf = (a) => `${a.x_col}|${a.y_col}`;
+      if (!assocs.some((a) => keyOf(a) === state.relAssocKey)) state.relAssocKey = keyOf(assocs[0]);
+      const scatterHost = makeSvgHost();
+      const scatterNote = document.createElement("div");
+      const draw = () => {
+        clearNode(scatterHost);
+        clearNode(scatterNote);
+        const assoc = assocs.find((a) => keyOf(a) === state.relAssocKey);
+        if (assoc) renderSimpsonScatterSvg(scatterHost, scatterNote, assoc, sources, vis.rows || []);
+      };
+      const controls = document.createElement("div");
+      controls.className = "diag-controls";
+      controls.appendChild(
+        makeLabeledSelect(
+          "rel-assoc",
+          "Numeric pair (Simpson reversals first)",
+          assocs.map((a) => ({
+            value: keyOf(a),
+            label: `${a.simpson_paradox ? "[SIMPSON] " : ""}${a.x_label} ↔ ${a.y_label}`,
+          })),
+          state.relAssocKey,
+          (value) => {
+            state.relAssocKey = value;
+            draw();
+          }
+        )
+      );
+      s3.appendChild(controls);
+      s3.appendChild(scatterNote);
+      s3.appendChild(scatterHost);
+      draw();
+    }
+    el.relationalBody.appendChild(s3);
+  }
+
+  function renderSuperPlotSvg(host, noteHost, measureLabel, entry) {
+    const srcs = entry.sources || [];
+    const K = srcs.length;
+    const W = 760;
+    const labelW = 200;
+    const rightW = 150;
+    const x0 = labelW;
+    const x1 = W - rightW;
+    const laneH = 34;
+    const top = 40;
+    const H = top + K * laneH + 78;
+
+    const gMin = Math.min(...srcs.map((s) => numOr(s.min)));
+    const gMax = Math.max(...srcs.map((s) => numOr(s.max)));
+    const scale = computeTicks(gMin, gMax, 5);
+    const sx = (v) => x0 + ((v - scale.min) / (scale.max - scale.min)) * (x1 - x0);
+
+    const totalN = srcs.reduce((a, s) => a + numOr(s.n), 0);
+    const pooledMean = totalN > 0 ? srcs.reduce((a, s) => a + numOr(s.n) * numOr(s.mean), 0) / totalN : 0;
+    const pooledVar =
+      totalN > 0
+        ? srcs.reduce(
+            (a, s) => a + numOr(s.n) * (numOr(s.sd) ** 2 + (numOr(s.mean) - pooledMean) ** 2),
+            0
+          ) / totalN
+        : 0;
+    const pooledSd = Math.sqrt(pooledVar);
+
+    const svg = makeChartSvg(
+      W,
+      H,
+      "superplot-title",
+      `SuperPlot of ${measureLabel} stratified by ${K} sources with pooled reference`
+    );
+
+    if (entry.scale_shift_warning) {
+      sPill(svg, 6, 16, "[SCALE SHIFT]", "var(--accent-red)", { size: 10 });
+      const ratio = entry.median_ratio !== null && entry.median_ratio !== undefined ? ` · median ratio ${fmtNum(entry.median_ratio)}x` : "";
+      sText(svg, 100, 16, `max shift ${numOr(entry.max_standardized_shift).toFixed(2)}σ${ratio}`, {
+        size: 10.5,
+        bold: true,
+        fill: "var(--accent-red)",
+      });
+    } else {
+      sText(svg, 6, 16, `max standardized shift ${numOr(entry.max_standardized_shift).toFixed(2)}σ`, {
+        size: 10.5,
+        fill: "var(--ink-muted)",
+      });
+    }
+    sText(svg, x1 + 8, 34, "Δ vs pooled mean", { size: 9.5, bold: true, fill: "var(--ink-muted)" });
+
+    srcs.forEach((s, i) => {
+      const yTop = top + i * laneH;
+      const yMid = yTop + laneH / 2;
+      const color = seriesColor(i);
+      sMarker(svg, seriesKind(i), 14, yMid, 4.5, color);
+      sText(svg, 26, yMid - 1, truncateLabel(s.name, 22), { size: 10.5, bold: true, fill: color });
+      sText(svg, 26, yMid + 11, `n=${numOr(s.n)}`, { size: 9.5, fill: "var(--ink-muted)" });
+      sLine(svg, sx(numOr(s.min)), yMid, sx(numOr(s.max)), yMid, { stroke: color, sw: 1.5 });
+      sLine(svg, sx(numOr(s.min)), yMid - 5, sx(numOr(s.min)), yMid + 5, { stroke: color, sw: 1.5 });
+      sLine(svg, sx(numOr(s.max)), yMid - 5, sx(numOr(s.max)), yMid + 5, { stroke: color, sw: 1.5 });
+      const qx0 = sx(numOr(s.q25));
+      const qx1 = sx(numOr(s.q75));
+      sRect(svg, qx0, yMid - 8, Math.max(2, qx1 - qx0), 16, { fill: "var(--surface)", stroke: color, sw: 2 });
+      sLine(svg, sx(numOr(s.median)), yMid - 8, sx(numOr(s.median)), yMid + 8, { stroke: color, sw: 3.5 });
+
+      const shift = pooledSd > 0 ? (numOr(s.mean) - pooledMean) / pooledSd : 0;
+      const tone =
+        Math.abs(shift) >= 2.5
+          ? "var(--accent-red)"
+          : Math.abs(shift) >= 1.5
+            ? "var(--accent-yellow)"
+            : "var(--ink-muted)";
+      sPill(svg, x1 + 8, yMid + 4, `Δ ${shift >= 0 ? "+" : "−"}${Math.abs(shift).toFixed(2)}σ`, tone, {
+        size: 10,
+        dash: Math.abs(shift) >= 1.5 && Math.abs(shift) < 2.5 ? "3 2" : null,
+      });
+    });
+
+    // Dashed monochrome pooled reference bar.
+    const py = top + K * laneH + 8;
+    sText(svg, 26, py + 12, "POOLED (derived)", { size: 10.5, bold: true });
+    sText(svg, 26, py + 24, `n=${totalN}`, { size: 9.5, fill: "var(--ink-muted)" });
+    sRect(svg, sx(pooledMean - pooledSd), py + 2, Math.max(2, sx(pooledMean + pooledSd) - sx(pooledMean - pooledSd)), 18, {
+      stroke: "var(--ink)",
+      sw: 1.75,
+      dash: "5 3",
+    });
+    sLine(svg, sx(pooledMean), py, sx(pooledMean), py + 22, { stroke: "var(--ink)", sw: 2.5, dash: "5 3" });
+
+    // Shared X axis.
+    const ay = py + 34;
+    sLine(svg, x0, ay, x1, ay, { sw: 1.75 });
+    for (const tv of scale.ticks) {
+      sLine(svg, sx(tv), ay, sx(tv), ay + 5, { sw: 1.5 });
+      sText(svg, sx(tv), ay + 17, fmtNum(tv), { anchor: "middle", size: 10 });
+    }
+    sText(svg, (x0 + x1) / 2, ay + 31, measureLabel, { anchor: "middle", size: 11, bold: true });
+
+    host.appendChild(svg);
+
+    if (entry.scale_shift_warning) {
+      const alert = document.createElement("p");
+      alert.className = "diag-alert";
+      alert.textContent = `[SCALE SHIFT] Sources disagree on ${measureLabel} by ${numOr(entry.max_standardized_shift).toFixed(2)}σ${entry.median_ratio ? ` (median ratio ${fmtNum(entry.median_ratio)}x)` : ""}. Check units or instrument calibration before pooling.`;
+      noteHost.appendChild(alert);
+    }
+    host.appendChild(makeCaption("Lane: whisker = min–max, box = IQR, thick tick = median. Δ = (source mean − pooled mean) / pooled SD (pooled reference is dashed and derived from per-source summaries)."));
+    host.appendChild(
+      buildDataTableDetails(
+        `View ${measureLabel} per-source summary table`,
+        ["Source", "n", "Mean", "SD", "Min", "Q25", "Median", "Q75", "Max"],
+        srcs.map((s) => [s.name, s.n, fmtNum(s.mean), fmtNum(s.sd), fmtNum(s.min), fmtNum(s.q25), fmtNum(s.median), fmtNum(s.q75), fmtNum(s.max)])
+      )
+    );
+  }
+
+  function renderSimpsonScatterSvg(host, noteHost, assoc, sources, rows) {
+    const K = Math.max(1, sources.length);
+    const W = 760;
+    const H = 430;
+    const m = { top: 66, right: 28, bottom: 52, left: 78 };
+    const plotW = W - m.left - m.right;
+    const plotH = H - m.top - m.bottom;
+
+    let pts = [];
+    const raw = Array.isArray(assoc.points) ? assoc.points : Array.isArray(assoc.scatter_points) ? assoc.scatter_points : null;
+    if (raw) {
+      for (const p of raw) {
+        if (Array.isArray(p) && Number.isFinite(p[0]) && Number.isFinite(p[1])) {
+          pts.push({ x: p[0], y: p[1], s: Number.isInteger(p[2]) ? p[2] : 0 });
+        }
+      }
+    } else {
+      const idxById = new Map(sources.map((s, i) => [s.dataset_id, i]));
+      for (const row of rows) {
+        const vx = row[assoc.x_col];
+        const vy = row[assoc.y_col];
+        if (typeof vx === "number" && typeof vy === "number" && Number.isFinite(vx) && Number.isFinite(vy)) {
+          pts.push({ x: vx, y: vy, s: idxById.has(row._lb_dataset_id) ? idxById.get(row._lb_dataset_id) : 0 });
+        }
+      }
+    }
+    if (pts.length === 0) {
+      host.appendChild(makeCaption(`No paired points available for ${assoc.x_label} vs ${assoc.y_label}.`));
+      return;
+    }
+
+    const xMin = Math.min(...pts.map((p) => p.x));
+    const xMax = Math.max(...pts.map((p) => p.x));
+    const yMin = Math.min(...pts.map((p) => p.y));
+    const yMax = Math.max(...pts.map((p) => p.y));
+    const xs = computeTicks(xMin, xMax, 5);
+    const ys = computeTicks(yMin, yMax, 5);
+    const sx = (v) => m.left + ((v - xs.min) / (xs.max - xs.min)) * plotW;
+    const sy = (v) => m.top + plotH - ((v - ys.min) / (ys.max - ys.min)) * plotH;
+
+    const svg = makeChartSvg(
+      W,
+      H,
+      "simpson-title",
+      `Per-source scatter of ${assoc.y_label} versus ${assoc.x_label} with per-source and pooled trend lines${assoc.simpson_paradox ? "; Simpson sign reversal detected" : ""}`
+    );
+    const clipId = nextSvgId("plot-clip");
+    const defs = svgEl("defs");
+    const clip = svgEl("clipPath", { id: clipId });
+    clip.appendChild(svgEl("rect", { x: m.left, y: m.top, width: plotW, height: plotH }));
+    defs.appendChild(clip);
+    svg.appendChild(defs);
+
+    const trends = assoc.source_trends || [];
+    const trendByIdx = new Map();
+    trends.forEach((t, k) => {
+      let idx = sources.findIndex((s) => s.dataset_id === t.dataset_id);
+      if (idx < 0) idx = k;
+      trendByIdx.set(idx, t);
+    });
+
+    // Alert banner.
+    if (assoc.simpson_paradox) {
+      sRect(svg, 4, 4, W - 8, 26, { fill: "var(--surface)", stroke: "var(--accent-red)", sw: 2.5 });
+      sText(
+        svg,
+        14,
+        22,
+        `▲ [SIMPSON SIGN REVERSAL] pooled r=${assoc.r === null || assoc.r === undefined ? "n/a" : assoc.r.toFixed(2)} vs per-source ${trends
+          .slice(0, 4)
+          .map((t) => `r=${t.r === null || t.r === undefined ? "n/a" : t.r.toFixed(2)}`)
+          .join(", ")}`,
+        { size: 11.5, bold: true, fill: "var(--accent-red)" }
+      );
+    }
+
+    // Axes.
+    sLine(svg, m.left, m.top, m.left, m.top + plotH, { sw: 1.75 });
+    sLine(svg, m.left, m.top + plotH, m.left + plotW, m.top + plotH, { sw: 1.75 });
+    for (const tv of xs.ticks) {
+      sLine(svg, sx(tv), m.top + plotH, sx(tv), m.top + plotH + 6, {});
+      sText(svg, sx(tv), m.top + plotH + 20, fmtNum(tv), { anchor: "middle", size: 10.5 });
+    }
+    for (const tv of ys.ticks) {
+      sLine(svg, m.left - 6, sy(tv), m.left, sy(tv), {});
+      sText(svg, m.left - 10, sy(tv) + 4, fmtNum(tv), { anchor: "end", size: 10.5 });
+    }
+    sText(svg, m.left + plotW / 2, H - 10, assoc.x_label, { anchor: "middle", size: 12, bold: true });
+    const yTitle = sText(svg, 18, m.top + plotH / 2, assoc.y_label, { anchor: "middle", size: 12, bold: true });
+    yTitle.setAttribute("transform", `rotate(-90 18 ${m.top + plotH / 2})`);
+
+    // Legend (marker + color + per-source r).
+    const legendItems = sources.map((s, i) => {
+      const t = trendByIdx.get(i);
+      const rTxt = t && t.r !== null && t.r !== undefined ? ` r=${t.r.toFixed(2)}` : "";
+      return { kind: seriesKind(i), color: seriesColor(i), label: `${truncateLabel(s.name, 16)}${rTxt}` };
+    });
+    drawColoredLegend(svg, legendItems.slice(0, 5), W - 8, 50);
+
+    // Trend lines (clipped to the plot area).
+    const gLines = svgEl("g", { "clip-path": `url(#${clipId})` });
+    if (assoc.slope !== null && assoc.slope !== undefined && assoc.intercept !== null && assoc.intercept !== undefined) {
+      sLine(gLines, sx(xs.min), sy(assoc.slope * xs.min + assoc.intercept), sx(xs.max), sy(assoc.slope * xs.max + assoc.intercept), {
+        stroke: "var(--ink)",
+        sw: 2.25,
+        dash: "7 4",
+      });
+    }
+    for (let i = 0; i < K; i += 1) {
+      const t = trendByIdx.get(i);
+      if (!t || t.slope === null || t.slope === undefined || t.intercept === null || t.intercept === undefined) continue;
+      const own = pts.filter((p) => p.s === i).map((p) => p.x);
+      const a = own.length > 0 ? Math.min(...own) : xMin;
+      const b = own.length > 0 ? Math.max(...own) : xMax;
+      sLine(gLines, sx(a), sy(t.slope * a + t.intercept), sx(b), sy(t.slope * b + t.intercept), {
+        stroke: seriesColor(i),
+        sw: 2.75,
+      });
+    }
+    svg.appendChild(gLines);
+
+    const maxMarkers = 400;
+    const stride = pts.length > maxMarkers ? pts.length / maxMarkers : 1;
+    for (let i = 0; i < pts.length; i += stride) {
+      const p = pts[Math.floor(i)];
+      const src = sources[p.s];
+      appendShapeMarker(
+        svg,
+        seriesKind(p.s),
+        sx(p.x),
+        sy(p.y),
+        3.6,
+        `${src ? src.name : `source ${p.s}`}: ${assoc.x_label}=${fmtNum(p.x)}, ${assoc.y_label}=${fmtNum(p.y)}`,
+        null,
+        seriesColor(p.s)
+      );
+    }
+
+    host.appendChild(svg);
+
+    if (assoc.simpson_paradox) {
+      const alert = document.createElement("p");
+      alert.className = "diag-alert";
+      alert.textContent = `[SIMPSON SIGN REVERSAL] The pooled trend for ${assoc.x_label} vs ${assoc.y_label} disagrees with the per-source trends. Do not interpret the pooled line without stratifying by source.`;
+      noteHost.appendChild(alert);
+    }
+    host.appendChild(
+      makeCaption(
+        `Solid colored lines: per-source OLS trends. Dashed black line: pooled OLS (n=${numOr(assoc.n_paired)}${assoc.r !== null && assoc.r !== undefined ? `, r=${assoc.r.toFixed(3)}` : ""}).`
+      )
+    );
+    host.appendChild(
+      buildDataTableDetails(
+        "View per-source trend table",
+        ["Source", "n paired", "r", "Slope", "Intercept"],
+        trends.map((t) => [t.name, t.n_paired, t.r === null || t.r === undefined ? "--" : t.r.toFixed(3), fmtNum(t.slope), fmtNum(t.intercept)])
+      )
+    );
+  }
+
+  function renderLinkedDiagnostics(vis, ld) {
+    // 1. Compact bipartite match & row-multiplier accounting strip.
+    const s1 = makeSection("Bipartite Match & Row-Multiplier Accounting");
+    const h1 = makeSvgHost();
+    if (ld.diagnostics) {
+      renderLinkAccountingSvg(h1, ld.diagnostics, { compact: true });
+    } else {
+      h1.appendChild(makeCaption("Link diagnostics unavailable for this view."));
+    }
+    s1.appendChild(h1);
+    const crossCount = numOr(ld.cross_link_association_count);
+    const note = document.createElement("p");
+    note.className = "diag-note";
+    note.appendChild(makePill("◆ [CROSS-LINK]", "blue"));
+    note.appendChild(
+      document.createTextNode(
+        `${crossCount} association pair(s) span both linked tables. They rank first in [A]; use “Cross-Link Only” to isolate them.`
+      )
+    );
+    s1.appendChild(note);
+    el.relationalBody.appendChild(s1);
+
+    // 2. Join attrition bias inspector.
+    const s2 = makeSection("Join Attrition Bias Inspector");
+    const checks = ld.attrition_checks || [];
+    const unmatched = ld.diagnostics ? numOr(ld.diagnostics.left_unmatched_rows) : 0;
+    if (checks.length === 0) {
+      s2.appendChild(
+        makeCaption(
+          unmatched === 0
+            ? "Every left row found a match, so there is no join attrition to compare."
+            : "No left-origin numeric measure has enough rows to compare matched vs unmatched left rows."
+        )
+      );
+    } else {
+      const h2 = makeSvgHost();
+      renderAttritionSvg(h2, checks);
+      s2.appendChild(h2);
+    }
+    el.relationalBody.appendChild(s2);
+  }
+
+  function renderAttritionSvg(host, checks) {
+    const items = [...checks]
+      .sort(
+        (a, b) =>
+          Number(Boolean(b.bias_flagged)) - Number(Boolean(a.bias_flagged)) ||
+          Math.abs(numOr(b.standardized_shift)) - Math.abs(numOr(a.standardized_shift))
+      )
+      .slice(0, 8);
+    const W = 760;
+    const labelW = 210;
+    const rightW = 170;
+    const x0 = labelW;
+    const x1 = W - rightW;
+    const blockH = 74;
+    const H = 30 + items.length * blockH + 8;
+    const svg = makeChartSvg(
+      W,
+      H,
+      "attrition-title",
+      `Join attrition bias: matched versus unmatched left rows for ${items.length} left-origin measures`
+    );
+    drawColoredLegend(
+      svg,
+      [
+        { kind: "circle-solid", color: "var(--accent-blue)", label: "Matched left rows" },
+        { kind: "triangle-hollow", color: "var(--accent-yellow)", label: "Unmatched (no bias flag)" },
+        { kind: "square-hollow", color: "var(--accent-red)", label: "Unmatched (bias flagged)" },
+      ],
+      W - 8,
+      16
+    );
+
+    const drawLane = (stats, yMid, sx, color, kind, label) => {
+      sMarker(svg, kind, 16, yMid, 4.5, color);
+      sText(svg, 28, yMid + 4, `${label} n=${stats ? numOr(stats.n) : 0}`, { size: 10, bold: true, fill: color });
+      if (!stats || numOr(stats.n) === 0) {
+        sText(svg, x0 + 6, yMid + 4, "no finite values", { size: 10, italic: true, fill: "var(--ink-muted)" });
+        return;
+      }
+      sLine(svg, sx(stats.min), yMid, sx(stats.max), yMid, { stroke: color, sw: 1.5 });
+      sLine(svg, sx(stats.min), yMid - 5, sx(stats.min), yMid + 5, { stroke: color, sw: 1.5 });
+      sLine(svg, sx(stats.max), yMid - 5, sx(stats.max), yMid + 5, { stroke: color, sw: 1.5 });
+      sRect(svg, sx(stats.q25), yMid - 8, Math.max(2, sx(stats.q75) - sx(stats.q25)), 16, {
+        fill: "var(--surface)",
+        stroke: color,
+        sw: 2,
+        dash: kind === "circle-solid" ? null : "4 2",
+      });
+      sLine(svg, sx(stats.median), yMid - 8, sx(stats.median), yMid + 8, { stroke: color, sw: 3.5 });
+    };
+
+    items.forEach((c, i) => {
+      const yTop = 28 + i * blockH;
+      const mt = c.matched;
+      const um = c.unmatched;
+      const vals = [mt, um]
+        .filter((s) => s && numOr(s.n) > 0)
+        .flatMap((s) => [numOr(s.min), numOr(s.max)]);
+      const lo = vals.length > 0 ? Math.min(...vals) : 0;
+      const hi = vals.length > 0 ? Math.max(...vals) : 1;
+      const scale = computeTicks(lo, hi, 3);
+      const sx = (v) => x0 + ((v - scale.min) / (scale.max - scale.min)) * (x1 - x0);
+      const flagged = Boolean(c.bias_flagged);
+
+      sText(svg, 6, yTop + 8, truncateLabel(c.original_name || c.column_name, 30), { size: 11, bold: true });
+      drawLane(mt, yTop + 24, sx, "var(--accent-blue)", "circle-solid", "Matched");
+      drawLane(
+        um,
+        yTop + 48,
+        sx,
+        flagged ? "var(--accent-red)" : "var(--accent-yellow)",
+        flagged ? "square-hollow" : "triangle-hollow",
+        "Unmatched"
+      );
+      sText(svg, x0, yTop + 68, fmtNum(scale.min), { size: 9, fill: "var(--ink-muted)" });
+      sText(svg, x1, yTop + 68, fmtNum(scale.max), { anchor: "end", size: 9, fill: "var(--ink-muted)" });
+
+      const shift = numOr(c.standardized_shift);
+      sPill(
+        svg,
+        x1 + 12,
+        yTop + 28,
+        `Δ ${shift >= 0 ? "+" : "−"}${Math.abs(shift).toFixed(2)}σ`,
+        flagged ? "var(--accent-red)" : "var(--ink-muted)",
+        { size: 10 }
+      );
+      if (flagged) {
+        sPill(svg, x1 + 12, yTop + 50, "[BIAS FLAGGED]", "var(--accent-red)", { size: 10 });
+      } else {
+        sText(svg, x1 + 12, yTop + 50, "no bias flag", { size: 10, fill: "var(--ink-muted)" });
+      }
+      sLine(svg, 0, yTop + blockH - 2, W, yTop + blockH - 2, { stroke: "var(--border-subtle)", sw: 0.5 });
+    });
+
+    host.appendChild(svg);
+    host.appendChild(
+      buildDataTableDetails(
+        "View attrition bias table",
+        ["Measure", "Matched n", "Matched median", "Unmatched n", "Unmatched median", "Shift σ", "Bias flagged"],
+        items.map((c) => [
+          c.original_name || c.column_name,
+          c.matched ? c.matched.n : 0,
+          c.matched ? fmtNum(c.matched.median) : "--",
+          c.unmatched ? c.unmatched.n : 0,
+          c.unmatched ? fmtNum(c.unmatched.median) : "--",
+          fmtNum(c.standardized_shift),
+          c.bias_flagged ? "YES" : "no",
+        ])
+      )
+    );
+  }
 
   // INITIAL BOOTSTRAP
   async function boot() {
