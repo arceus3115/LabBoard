@@ -249,29 +249,11 @@ def _natural_group_sort_key(label: str) -> tuple[int, float, str]:
 
 
 def _is_discrete_groupable_attr(attr: AttributeProfile) -> bool:
-    if bool(getattr(attr, "is_discrete_groupable", False)):
-        return True
-    if attr.role == "dimension" or attr.logical_type == "boolean":
-        return attr.n_distinct >= 2
-    return (
-        attr.logical_type == "integer"
-        and 2 <= attr.n_distinct <= 15
-        and attr.n_non_null > attr.n_distinct
-    )
+    return bool(attr.is_discrete_groupable) and attr.n_distinct >= 2
 
 
 def _is_temporal_axis_attr(attr: AttributeProfile) -> bool:
-    if bool(getattr(attr, "is_temporal_axis", False)):
-        return True
-    if attr.role == "temporal" or attr.logical_type == "temporal":
-        return True
-    return (
-        attr.logical_type == "integer"
-        and attr.column_name.lower() in ("year", "yr")
-        and attr.numeric_summary is not None
-        and 1800.0 <= attr.numeric_summary.min
-        and attr.numeric_summary.max <= 2200.0
-    )
+    return bool(attr.is_temporal_axis or attr.role == "temporal" or attr.logical_type == "temporal")
 
 
 def _parse_temporal_point(val: Any, logical_type: str) -> tuple[float, str] | None:
@@ -335,43 +317,21 @@ def compute_attribute_histograms(
     """Compute exact full-dataset histogram bins for numeric and censored-numeric attributes."""
     histograms: dict[str, dict[str, Any]] = {}
     for attr in _all_descriptor_attributes(descriptor):
-        censored_summary = getattr(attr, "censored_numeric_summary", None)
+        censored_summary = attr.censored_numeric_summary
         summary = attr.numeric_summary or censored_summary
-        is_censored = attr.numeric_summary is None and censored_summary is not None
         if summary is None:
-            # Fallback for mixed TEXT columns with coercion warnings before fabric merge.
-            if not (attr.sqlite_type == "TEXT" and attr.coercion_warnings):
-                continue
-            parsed_vals: list[float] = []
-            non_null_count = 0
-            for row in rows:
-                raw = row.get(attr.column_name)
-                if raw is None:
-                    continue
-                non_null_count += 1
+            continue
+        is_censored = attr.numeric_summary is None and censored_summary is not None
+        vals: list[float] = []
+        n_censored = attr.n_censored
+        for row in rows:
+            raw = row.get(attr.column_name)
+            if is_censored:
                 fv = _try_parse_finite_float(raw)
                 if fv is not None:
-                    parsed_vals.append(fv)
-            if (
-                len(parsed_vals) < 2
-                or non_null_count == 0
-                or len(parsed_vals) / non_null_count < 0.5
-            ):
-                continue
-            vals = parsed_vals
-            n_censored = non_null_count - len(parsed_vals)
-            is_censored = True
-        else:
-            vals = []
-            n_censored = int(getattr(attr, "n_censored", 0))
-            for row in rows:
-                raw = row.get(attr.column_name)
-                if is_censored:
-                    fv = _try_parse_finite_float(raw)
-                    if fv is not None:
-                        vals.append(fv)
-                elif _is_finite_number(raw):
-                    vals.append(float(raw))
+                    vals.append(fv)
+            elif _is_finite_number(raw):
+                vals.append(float(raw))
 
         if not vals:
             continue
