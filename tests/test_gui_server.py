@@ -1,0 +1,415 @@
+"""End-to-end tests for LabBoard's local HTTP middleware, multipart uploads, and monochrome GUI."""
+
+from __future__ import annotations
+
+import gzip
+import http.client
+import json
+import re
+import shutil
+import subprocess
+import threading
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from labboard_fabric import LabBoardMiddleware, create_server
+from labboard_fabric.server import STATIC_DIR
+
+FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures"
+_HEX_COLOR_RE = re.compile(r"#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})\b")
+_INLINE_HANDLER_RE = re.compile(
+    r"\bon(?:click|change|input|submit|keydown|load)\s*=", re.IGNORECASE
+)
+
+
+def _encode_multipart(
+    fields: list[tuple[str, str]],
+    files: list[tuple[str, str, bytes, str]],
+    boundary: str = "----LabBoardTestBoundary7MA4YWxkTrZu0gW",
+) -> tuple[str, bytes]:
+    chunks: list[bytes] = []
+    for name, value in fields:
+        chunks.append(
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="{name}"\r\n\r\n'
+            f"{value}\r\n".encode()
+        )
+    for field_name, filename, content, content_type in files:
+        chunks.append(
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="{field_name}"; filename="{filename}"\r\n'
+            f"Content-Type: {content_type}\r\n\r\n".encode()
+        )
+        chunks.append(content)
+        chunks.append(b"\r\n")
+    chunks.append(f"--{boundary}--\r\n".encode())
+    return f"multipart/form-data; boundary={boundary}", b"".join(chunks)
+
+
+def _dispatch_json_post(
+    mw: LabBoardMiddleware,
+    path: str,
+    payload: dict[str, Any],
+) -> tuple[int, dict[str, Any]]:
+    resp = mw.dispatch(
+        "POST",
+        path,
+        {"Content-Type": "application/json"},
+        json.dumps(payload).encode(),
+    )
+    return resp.status, json.loads(resp.body.decode("utf-8"))
+
+
+def test_static_frontend_security_accessibility_and_monochrome_invariants() -> None:
+    html_text = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
+    css_text = (STATIC_DIR / "styles.css").read_text(encoding="utf-8")
+    js_text = (STATIC_DIR / "app.js").read_text(encoding="utf-8")
+
+    # HTML accessibility and color-scheme invariants.
+    assert '<meta name="color-scheme" content="light dark">' in html_text
+    assert html_text.count("<h1") == 1
+    assert html_text.count("<main") == 1
+    assert 'role="tablist"' in html_text
+    assert 'hidden="until-found"' in html_text
+    assert not _INLINE_HANDLER_RE.search(html_text)
+
+    # Zero external network URLs (only standard W3C SVG XML namespace permitted).
+    for asset_text in (html_text, css_text, js_text):
+        assert "https://" not in asset_text
+        http_urls = re.findall(r"http://[^\s\"')]+", asset_text)
+        assert all(u == "http://www.w3.org/2000/svg" for u in http_urls)
+
+    # Pure monochrome palette check: every CSS hex color must have R == G == B.
+    hex_matches = _HEX_COLOR_RE.findall(css_text)
+    assert hex_matches, "Expected monochrome hex tokens in styles.css"
+    for hex_val in hex_matches:
+        if len(hex_val) == 3:
+            r, g, b = hex_val[0], hex_val[1], hex_val[2]
+        else:
+            r, g, b = hex_val[0:2], hex_val[2:4], hex_val[4:6]
+        assert r.lower() == g.lower() == b.lower(), f"Non-monochrome color #{hex_val} in styles.css"
+
+    # Verify JS parses cleanly with Node when installed.
+    node_bin = shutil.which("node")
+    if node_bin:
+        check = subprocess.run(
+            [node_bin, "--check", str(STATIC_DIR / "app.js")],
+            capture_output=True,
+            text=True,
+        )
+        assert check.returncode == 0, check.stderr
+
+
+def test_static_serving_csp_and_path_traversal_guard() -> None:
+    mw = LabBoardMiddleware(":memory:")
+    try:
+        resp = mw.dispatch("GET", "/", {})
+        hdrs = {k.lower(): v for k, v in resp.headers.items()}
+        assert resp.status == 200
+        assert "text/html" in hdrs["content-type"]
+        assert "connect-src 'self'" in hdrs["content-security-policy"]
+        assert hdrs["x-content-type-options"] == "nosniff"
+        assert b"LABBOARD // DATA FABRIC" in resp.body
+
+        for asset, expected_mime in (
+            ("/static/styles.css", "text/css"),
+            ("/static/app.js", "text/javascript"),
+        ):
+            r = mw.dispatch("GET", asset, {})
+            r_hdrs = {k.lower(): v for k, v in r.headers.items()}
+            assert r.status == 200
+            assert expected_mime in r_hdrs["content-type"]
+            assert len(r.body) > 100
+
+        # Path traversal attempt must return 404.
+        bad = mw.dispatch("GET", "/static/../server.py", {})
+        assert bad.status == 404
+
+        health_resp = mw.dispatch("GET", "/api/health", {})
+        assert health_resp.status == 200
+        health = json.loads(health_resp.body.decode("utf-8"))
+        assert health["status"] == "ok"
+        assert ".csv.gz" in health["supported_extensions"]
+    finally:
+        mw.close()
+
+
+def test_multipart_multi_format_upload_auto_sidecar_and_xlsx_all_sheets() -> None:
+    siemens_bytes = (FIXTURES_DIR / "siemens_mri.csv").read_bytes()
+    ge_bytes = (FIXTURES_DIR / "ge_mri.json").read_bytes()
+    ge_sidecar_bytes = (FIXTURES_DIR / "ge_mri_sidecar.json").read_bytes()
+    sensor_gz = gzip.compress((FIXTURES_DIR / "sensor_edge_cases.tsv").read_bytes(), mtime=0)
+    xlsx_bytes = (FIXTURES_DIR / "clinical_cohort.xlsx").read_bytes()
+
+    ctype, multipart_body = _encode_multipart(
+        fields=[("all_sheets", "true")],
+        files=[
+            ("files", "siemens_mri.csv", siemens_bytes, "text/csv"),
+            ("files", "ge_mri.json", ge_bytes, "application/json"),
+            ("files", "ge_mri_sidecar.json", ge_sidecar_bytes, "application/json"),
+            ("files", "sensor_edge_cases.tsv.gz", sensor_gz, "application/gzip"),
+            (
+                "files",
+                "clinical_cohort.xlsx",
+                xlsx_bytes,
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            ),
+        ],
+    )
+
+    mw = LabBoardMiddleware(":memory:")
+    try:
+        resp = mw.dispatch(
+            "POST",
+            "/api/datasets/upload",
+            {"Content-Type": ctype},
+            multipart_body,
+        )
+        assert resp.status == 201
+        data = json.loads(resp.body.decode("utf-8"))
+
+        # 5 datasets registered: siemens_mri, ge_mri (paired sidecar), sensor_edge_cases,
+        # plus 2 sheets from clinical_cohort.xlsx.
+        names = [d["name"] for d in data["ingested"]]
+        assert len(names) == 5
+        assert data["paired_sidecars"] == [
+            {"data_file": "ge_mri.json", "sidecar_file": "ge_mri_sidecar.json"}
+        ]
+        assert len(data["metrics"]) == 4
+
+        by_name = {d["name"]: d for d in data["ingested"]}
+        ge_ds = by_name["ge_mri"]
+        assert ge_ds["sidecar_metadata"]["Manufacturer"] == "GE Medical Systems"
+        ge_tr = next(a for a in ge_ds["attributes"] if a["original_name"] == "acq.tr")
+        assert ge_tr["unit_hint"]["normalized_unit"] == "s"
+
+        sensor_ds = by_name["sensor_edge_cases"]
+        analyte = next(
+            a for a in sensor_ds["attributes"] if a["original_name"] == "Analyte [ug/mL]"
+        )
+        assert analyte["sqlite_type"] == "TEXT"
+        assert any("<LOD" in w for w in analyte["coercion_warnings"])
+    finally:
+        mw.close()
+
+
+def test_demo_study_visibility_associations_alignment_and_link_guards() -> None:
+    mw = LabBoardMiddleware(":memory:")
+    try:
+        status, demo_data = _dispatch_json_post(mw, "/api/datasets/demo", {})
+        assert status == 201
+        assert len(demo_data["ingested"]) == 3
+
+        # Inspect site_alpha_mri visibility associations (age vs hippocampus_vol + site grouping).
+        vis_resp = mw.dispatch("GET", "/api/targets/site_alpha_mri/visibility?limit=100", {})
+        assert vis_resp.status == 200
+        vis = json.loads(vis_resp.body.decode("utf-8"))
+        assert vis["total_rows"] == 18
+        assert vis["returned_rows"] == 18
+
+        num_by_pair = {(a["x_col"], a["y_col"]): a for a in vis["numeric_associations"]}
+        age_hipp = num_by_pair[("age_years", "hippocampus_vol_mm3")]
+        assert age_hipp["fit_available"] is True
+        assert age_hipp["n_paired"] == 17  # 1 explicit NA row excluded
+        assert age_hipp["n_excluded_null"] == 1
+        assert age_hipp["r"] < -0.7
+
+        # Inspect clinical_assay grouped association (cohort vs biomarker_crp).
+        clin_resp = mw.dispatch("GET", "/api/targets/clinical_assay/visibility?limit=100", {})
+        assert clin_resp.status == 200
+        clin_vis = json.loads(clin_resp.body.decode("utf-8"))
+        top_group = clin_vis["grouped_associations"][0]
+        assert top_group["group_col"] == "cohort"
+        assert top_group["eta_squared"] > 0.7
+
+        # Unit conflict guard: aligning TR (ms) with acq.tr (s) MUST return HTTP 409.
+        st_conflict, conflict_data = _dispatch_json_post(
+            mw,
+            "/api/views/align",
+            {
+                "view_id": "bad_tr_align",
+                "title": "Conflicting TR",
+                "dataset_ids": ["site_alpha_mri", "site_beta_mri"],
+                "aligned_attributes": [
+                    {
+                        "concept_name": "tr",
+                        "sources": {"site_alpha_mri": "tr_ms", "site_beta_mri": "acq_tr"},
+                    }
+                ],
+            },
+        )
+        assert st_conflict == 409
+        assert conflict_data["error"]["type"] == "UnitConflictError"
+
+        # Valid compatible vertical alignment returns HTTP 201 and is queryable via /visibility.
+        st_align, align_data = _dispatch_json_post(
+            mw,
+            "/api/views/align",
+            {
+                "view_id": "all_sites_mri",
+                "title": "All Sites MRI",
+                "dataset_ids": ["site_alpha_mri", "site_beta_mri"],
+                "aligned_attributes": [
+                    {
+                        "concept_name": "subject_id",
+                        "sources": {
+                            "site_alpha_mri": "subject_id",
+                            "site_beta_mri": "subject_code",
+                        },
+                    },
+                    {
+                        "concept_name": "hippocampal_volume",
+                        "sources": {
+                            "site_alpha_mri": "hippocampus_vol_mm3",
+                            "site_beta_mri": "hippocampal_volume",
+                        },
+                    },
+                ],
+                "include_unmapped_attributes": True,
+            },
+        )
+        assert st_align == 201
+        assert align_data["descriptor"]["row_count"] == 34
+
+        # Preview & materialize horizontal entity link to clinical_assay.
+        link_spec = {
+            "view_id": "mri_plus_clinical",
+            "title": "MRI + Clinical Assay",
+            "left_id": "all_sites_mri",
+            "right_id": "clinical_assay",
+            "left_keys": ["subject_id"],
+            "right_keys": ["participant_id"],
+            "join_type": "left",
+            "normalize_keys": True,
+        }
+        st_prev, prev_data = _dispatch_json_post(mw, "/api/views/link/preview", link_spec)
+        assert st_prev == 200
+        assert prev_data["diagnostics"]["cardinality"] == "1:1"
+        assert prev_data["diagnostics"]["left_matched_rows"] == 30
+
+        st_link, link_data = _dispatch_json_post(mw, "/api/views/link", link_spec)
+        assert st_link == 201
+        assert link_data["descriptor"]["row_count"] == 34
+
+        # Paginated raw rows endpoint works on linked view.
+        rows_resp = mw.dispatch("GET", "/api/targets/mri_plus_clinical/rows?limit=10&offset=5", {})
+        assert rows_resp.status == 200
+        rows_json = json.loads(rows_resp.body.decode("utf-8"))
+        assert len(rows_json["rows"]) == 10
+        assert rows_json["total_rows"] == 34
+
+        # Reset clears ephemeral in-memory session.
+        st_reset, reset_data = _dispatch_json_post(mw, "/api/workspace/reset", {"confirm": True})
+        assert st_reset == 200
+        assert reset_data["workspace"]["datasets"] == []
+        assert reset_data["workspace"]["views"] == []
+    finally:
+        mw.close()
+
+
+def test_many_to_many_guard_constant_predictor_upload_limits_and_file_reset(
+    tmp_path: Path,
+) -> None:
+    mw = LabBoardMiddleware(":memory:", max_upload_bytes=1024)
+    try:
+        # 1. Payload size guard (413).
+        ctype, huge_body = _encode_multipart(
+            fields=[],
+            files=[("files", "big.csv", b"a,b\n" + (b"1,2\n" * 600), "text/csv")],
+        )
+        r413 = mw.dispatch("POST", "/api/datasets/upload", {"Content-Type": ctype}, huge_body)
+        assert r413.status == 413
+        assert json.loads(r413.body.decode("utf-8"))["error"]["type"] == "PayloadTooLarge"
+
+        # 2. Constant predictor safety + M:N LinkIntegrityError (409 with diagnostics).
+        left_csv = b"id,const_x,meas_y\n001,5,10\n001,5,20\n002,5,30\n"
+        right_csv = b"id,score\n001,1\n001,2\n001,3\n"
+        ctype2, body2 = _encode_multipart(
+            fields=[],
+            files=[
+                ("files", "left_dup.csv", left_csv, "text/csv"),
+                ("files", "right_dup.csv", right_csv, "text/csv"),
+            ],
+        )
+        r_up = mw.dispatch("POST", "/api/datasets/upload", {"Content-Type": ctype2}, body2)
+        assert r_up.status == 201
+
+        vis_resp = mw.dispatch("GET", "/api/targets/left_dup/visibility", {})
+        assert vis_resp.status == 200
+        vis_json = json.loads(vis_resp.body.decode("utf-8"))
+        assert vis_json["numeric_associations"][0]["fit_available"] is False
+        assert vis_json["numeric_associations"][0]["r"] is None
+
+        st_mn, mn_err = _dispatch_json_post(
+            mw,
+            "/api/views/link",
+            {
+                "view_id": "mn_blocked",
+                "title": "Blocked M:N",
+                "left_id": "left_dup",
+                "right_id": "right_dup",
+                "left_keys": ["id"],
+                "right_keys": ["id"],
+                "allow_many_to_many": False,
+            },
+        )
+        assert st_mn == 409
+        assert mn_err["error"]["type"] == "LinkIntegrityError"
+        assert mn_err["error"]["diagnostics"]["cardinality"] == "M:N"
+        assert mn_err["error"]["diagnostics"]["fan_out_detected"] is True
+    finally:
+        mw.close()
+
+    # 3. File-backed SQLite workspace refuses reset without confirm=true.
+    db_file = tmp_path / "persisted.sqlite"
+    file_mw = LabBoardMiddleware(db_file)
+    try:
+        st_no_confirm, err_no_confirm = _dispatch_json_post(file_mw, "/api/workspace/reset", {})
+        assert st_no_confirm == 400
+        assert err_no_confirm["error"]["type"] == "ResetConfirmationRequired"
+    finally:
+        file_mw.close()
+
+
+def test_live_http_server_loopback_transport() -> None:
+    """Verify real ThreadingHTTPServer TCP loopback transport when sockets are allowed."""
+    mw = LabBoardMiddleware(":memory:")
+    try:
+        server = create_server(mw, host="127.0.0.1", port=0)
+    except PermissionError:
+        mw.close()
+        pytest.skip("TCP loopback bind blocked by sandbox")
+
+    port = int(server.server_address[1])
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            try:
+                conn.request("GET", "/api/health")
+            except PermissionError:
+                pytest.skip("TCP loopback connect blocked by sandbox")
+            resp = conn.getresponse()
+            body = resp.read()
+            assert resp.status == 200
+            assert json.loads(body.decode("utf-8"))["status"] == "ok"
+
+            conn2 = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                conn2.request("GET", "/")
+                resp2 = conn2.getresponse()
+                html = resp2.read()
+                assert resp2.status == 200
+                assert b"LABBOARD // DATA FABRIC" in html
+            finally:
+                conn2.close()
+        finally:
+            conn.close()
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=3.0)
+        mw.close()
