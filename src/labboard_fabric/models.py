@@ -182,6 +182,12 @@ class LinkDiagnostics(BaseModel):
     sample_unmatched_right_keys: tuple[str, ...] = ()
     fan_out_detected: bool
     warnings: tuple[str, ...] = ()
+    left_null_key_rows: int = 0
+    left_non_null_unmatched_rows: int = 0
+    right_null_key_rows: int = 0
+    row_multiplier: float = 1.0
+    key_match_breakdown: dict[str, int] = Field(default_factory=dict)
+    multiplicity_buckets: dict[str, int] = Field(default_factory=dict)
 
 
 class LinkCandidateSuggestion(BaseModel):
