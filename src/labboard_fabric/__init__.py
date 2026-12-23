@@ -40,6 +40,7 @@ from labboard_fabric.organize import (
     suggest_attribute_alignments,
     suggest_entity_links,
 )
+from labboard_fabric.server import LabBoardMiddleware, create_server
 from labboard_fabric.workspace import FabricWorkspace
 
 __all__ = [
@@ -57,6 +58,7 @@ __all__ = [
     "FabricWorkspace",
     "IngestionError",
     "IngestionMetrics",
+    "LabBoardMiddleware",
     "LinkCandidateSuggestion",
     "LinkDiagnostics",
     "LinkIntegrityError",
@@ -72,6 +74,7 @@ __all__ = [
     "ValueFrequency",
     "create_aligned_view",
     "create_linked_view",
+    "create_server",
     "describe_for_dashboard",
     "ingest_bytes",
     "ingest_file",

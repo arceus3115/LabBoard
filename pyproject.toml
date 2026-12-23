@@ -13,8 +13,14 @@ dependencies = [
     "openpyxl>=3.1",
 ]
 
+[project.scripts]
+labboard-ui = "labboard_fabric.__main__:main"
+
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+labboard_fabric = ["static/*"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]
