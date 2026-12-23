@@ -469,6 +469,17 @@ def compute_visibility_payload(
 
     all_attrs = [a for a in all_descriptor_attributes(descriptor) if a.column_name in available]
     measures = [m for m in descriptor.measures if m.column_name in available]
+    # Censored assay columns (mixed numbers + "<LOD" tokens) join the analysis through their
+    # numeric subset only; raw TEXT storage is never altered.
+    measure_names = {m.column_name for m in measures}
+    censored_extra = [
+        a
+        for a in all_attrs
+        if a.censored_numeric_summary is not None
+        and a.column_name not in measure_names
+        and a.role != "identifier"
+    ]
+    measures = [*measures, *censored_extra]
     pair_measures = measures[:MAX_PAIR_MEASURES]
 
     # ---- columns to scan ------------------------------------------------------------------
