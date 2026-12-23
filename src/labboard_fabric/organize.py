@@ -1121,6 +1121,18 @@ def plan_alignment(
             "include_unmapped_attributes=True or lower min_score."
         )
 
+    conflict_columns = {
+        (ds_id, col_name)
+        for conflict in unit_conflicts
+        for ds_id, col_name in conflict["sources"].items()
+    }
+    schema_matrix = _build_schema_matrix(
+        datasets,
+        aligned_concepts_meta,
+        unmapped_attributes,
+        conflict_columns,
+    )
+
     return {
         "view_id": resolved_view_id,
         "title": resolved_title,
@@ -1131,6 +1143,96 @@ def plan_alignment(
         "unmapped_attributes": unmapped_attributes,
         "auto_decisions": auto_decisions,
         "can_materialize": can_materialize,
+        "schema_matrix": schema_matrix,
+    }
+
+
+def _schema_matrix_cell(attr: AttributeProfile | None) -> dict[str, Any]:
+    if attr is None:
+        return {
+            "source_column": None,
+            "present": False,
+            "coverage_ratio": 0.0,
+            "sqlite_type": None,
+            "unit": None,
+            "n_censored": 0,
+        }
+    coverage = attr.n_non_null / attr.n_total if attr.n_total > 0 else 0.0
+    return {
+        "source_column": attr.column_name,
+        "present": True,
+        "coverage_ratio": round(max(0.0, min(1.0, coverage)), 4),
+        "sqlite_type": attr.sqlite_type,
+        "unit": attr.unit_hint.normalized_unit,
+        "n_censored": attr.n_censored,
+    }
+
+
+def _build_schema_matrix(
+    datasets: Sequence[DatasetRecord],
+    aligned_concepts_meta: Sequence[dict[str, Any]],
+    unmapped_attributes: dict[str, list[str]],
+    conflict_columns: set[tuple[str, str]],
+) -> dict[str, Any]:
+    """Build a per-concept x per-dataset presence/coverage/type/unit grid (no conversion)."""
+    attrs_by_ds: dict[str, dict[str, AttributeProfile]] = {
+        ds.dataset_id: {a.column_name: a for a in ds.attributes} for ds in datasets
+    }
+    rows: list[dict[str, Any]] = []
+
+    for concept in aligned_concepts_meta:
+        sources: dict[str, str] = concept["sources"]
+        members = {ds_id: attrs_by_ds[ds_id][col] for ds_id, col in sources.items()}
+        populated = [a for a in members.values() if a.n_non_null > 0]
+        resolved_type = _unify_sqlite_type(list(members.values()))
+        distinct_units = _cluster_distinct_units(members)
+        cells = {ds.dataset_id: _schema_matrix_cell(members.get(ds.dataset_id)) for ds in datasets}
+        rows.append(
+            {
+                "concept_name": concept["concept_name"],
+                "is_aligned": True,
+                "is_exclusive": False,
+                "unit_conflict": len(distinct_units) > 1,
+                "type_promoted": any(a.sqlite_type != resolved_type for a in populated),
+                "has_censored": any(a.n_censored > 0 for a in members.values()),
+                "resolved_type": resolved_type,
+                "resolved_unit": distinct_units[0] if len(distinct_units) == 1 else None,
+                "cells": cells,
+            }
+        )
+
+    exclusive: list[tuple[str, str, AttributeProfile]] = [
+        (ds.dataset_id, col, attrs_by_ds[ds.dataset_id][col])
+        for ds in datasets
+        for col in unmapped_attributes.get(ds.dataset_id, [])
+    ]
+    name_counts = Counter(col for _, col, _ in exclusive)
+    for ds_id, col, attr in exclusive:
+        concept_name = col if name_counts[col] == 1 else f"{ds_id}.{col}"
+        cells = {
+            ds.dataset_id: _schema_matrix_cell(attr if ds.dataset_id == ds_id else None)
+            for ds in datasets
+        }
+        rows.append(
+            {
+                "concept_name": concept_name,
+                "is_aligned": False,
+                "is_exclusive": True,
+                "unit_conflict": (ds_id, col) in conflict_columns,
+                "type_promoted": False,
+                "has_censored": attr.n_censored > 0,
+                "resolved_type": attr.sqlite_type,
+                "resolved_unit": attr.unit_hint.normalized_unit,
+                "cells": cells,
+            }
+        )
+
+    return {
+        "datasets": [
+            {"dataset_id": ds.dataset_id, "name": ds.name, "row_count": ds.row_count}
+            for ds in datasets
+        ],
+        "rows": rows,
     }
 
 
@@ -1670,6 +1772,9 @@ def _diagnostics_from_key_counts(
     right_counts: dict[tuple[Any, ...], int],
     right_null_rows: int,
     extra_warnings: Sequence[str] = (),
+    exact_matched_rows: int | None = None,
+    normalized_matched_rows: int | None = None,
+    applied_canonical: bool = False,
 ) -> LinkDiagnostics:
     matched_keys = set(left_counts) & set(right_counts)
     unmatched_left_keys = set(left_counts) - matched_keys
@@ -1727,6 +1832,33 @@ def _diagnostics_from_key_counts(
     if right_null_rows > 0:
         warnings.append(f"{right_null_rows} row(s) in '{right_id}' have NULL join key(s).")
 
+    # Key-match tiers: exact rows, rows rescued by trim/case, rows rescued by canonical core.
+    exact_rows = left_matched_rows if exact_matched_rows is None else exact_matched_rows
+    exact_rows = max(0, min(exact_rows, left_matched_rows))
+    if applied_canonical and normalized_matched_rows is not None:
+        norm_rows = max(exact_rows, min(normalized_matched_rows, left_matched_rows))
+    else:
+        norm_rows = left_matched_rows
+    key_match_breakdown = {
+        "exact": exact_rows,
+        "normalized": norm_rows - exact_rows,
+        "canonical": left_matched_rows - norm_rows,
+    }
+
+    # Per-left-row right-match multiplicity (NULL-key and unmatched left rows match 0).
+    buckets = {"0": left_unmatched_rows, "1": 0, "2": 0, "3_5": 0, "6_plus": 0}
+    for key in matched_keys:
+        multiplicity = right_counts[key]
+        if multiplicity == 1:
+            bucket = "1"
+        elif multiplicity == 2:
+            bucket = "2"
+        elif multiplicity <= 5:
+            bucket = "3_5"
+        else:
+            bucket = "6_plus"
+        buckets[bucket] += left_counts[key]
+
     return LinkDiagnostics(
         left_id=left_id,
         right_id=right_id,
@@ -1744,7 +1876,51 @@ def _diagnostics_from_key_counts(
         sample_unmatched_right_keys=sample_unmatched_right,
         fan_out_detected=fan_out_detected,
         warnings=tuple(warnings),
+        left_null_key_rows=left_null_rows,
+        left_non_null_unmatched_rows=left_unmatched_rows - left_null_rows,
+        right_null_key_rows=right_null_rows,
+        row_multiplier=round(result_rows / left_rows, 4) if left_rows > 0 else 1.0,
+        key_match_breakdown=key_match_breakdown,
+        multiplicity_buckets=buckets,
     )
+
+
+def _matched_left_rows(
+    left_counts: dict[tuple[Any, ...], int],
+    right_counts: dict[tuple[Any, ...], int],
+) -> int:
+    return sum(cnt for key, cnt in left_counts.items() if key in right_counts)
+
+
+def _composite_tier_matched_rows(
+    catalog: FabricCatalog,
+    left_relation: str,
+    left_columns: Sequence[str],
+    right_relation: str,
+    right_columns: Sequence[str],
+    modes: Sequence[KeyMatchMode],
+) -> tuple[int | None, int | None]:
+    """Return matched left rows under all-exact and all-normalized keys (None if not needed)."""
+    needs_exact = any(m != "exact" for m in modes)
+    needs_norm = "canonical" in modes
+    results: list[int | None] = []
+    for needed, tier in ((needs_exact, "exact"), (needs_norm, "normalized")):
+        if not needed:
+            results.append(None)
+            continue
+        tier_modes: tuple[KeyMatchMode, ...] = (
+            ("exact",) * len(left_columns)
+            if tier == "exact"
+            else ("normalized",) * len(left_columns)
+        )
+        _, l_cnt, _ = _fetch_composite_key_counts(
+            catalog, left_relation, left_columns, column_modes=tier_modes
+        )
+        _, r_cnt, _ = _fetch_composite_key_counts(
+            catalog, right_relation, right_columns, column_modes=tier_modes
+        )
+        results.append(_matched_left_rows(l_cnt, r_cnt))
+    return results[0], results[1]
 
 
 def _preview_entity_link_with_modes(
@@ -1796,6 +1972,14 @@ def _preview_entity_link_with_modes(
             "for matching only; raw key values preserved untouched)."
         )
 
+    exact_matched, norm_matched = _composite_tier_matched_rows(
+        catalog,
+        left_target.relation_name,
+        [a.column_name for a in left_key_attrs],
+        right_target.relation_name,
+        [a.column_name for a in right_key_attrs],
+        resolved_modes,
+    )
     return _diagnostics_from_key_counts(
         left_id=spec.left_id,
         right_id=spec.right_id,
@@ -1807,6 +1991,9 @@ def _preview_entity_link_with_modes(
         right_counts=right_counts,
         right_null_rows=right_null_rows,
         extra_warnings=extra_warnings,
+        exact_matched_rows=exact_matched,
+        normalized_matched_rows=norm_matched,
+        applied_canonical="canonical" in resolved_modes,
     )
 
 
@@ -2250,6 +2437,12 @@ def _pick_best_single_key_mode(
     allow_canonical: bool = True,
 ) -> tuple[KeyMatchMode, LinkDiagnostics]:
     """Evaluate exact, normalized, and (safe) canonical modes for one key column pair."""
+    exact_left = {(k,): v for k, v in l_prof.exact_counts.items()}
+    exact_right = {(k,): v for k, v in r_prof.exact_counts.items()}
+    norm_left = {(k,): v for k, v in l_prof.norm_counts.items()}
+    norm_right = {(k,): v for k, v in r_prof.norm_counts.items()}
+    exact_matched = _matched_left_rows(exact_left, exact_right)
+    norm_matched = _matched_left_rows(norm_left, norm_right)
     exact_diag = _diagnostics_from_key_counts(
         left_id=left_id,
         right_id=right_id,
@@ -2260,6 +2453,7 @@ def _pick_best_single_key_mode(
         right_rows=r_prof.total_rows,
         right_counts={(k,): v for k, v in r_prof.exact_counts.items()},
         right_null_rows=r_prof.null_rows,
+        exact_matched_rows=exact_matched,
     )
     best_mode: KeyMatchMode = "exact"
     best_diag = exact_diag
@@ -2274,6 +2468,7 @@ def _pick_best_single_key_mode(
         right_rows=r_prof.total_rows,
         right_counts={(k,): v for k, v in r_prof.norm_counts.items()},
         right_null_rows=r_prof.null_rows,
+        exact_matched_rows=exact_matched,
     )
     if _should_upgrade_mode(best_diag, norm_diag, allow_many_to_many=allow_many_to_many):
         best_mode = "normalized"
@@ -2307,6 +2502,9 @@ def _pick_best_single_key_mode(
                     "Canonical ID core matching applied on join keys (prefixes/leading zeros "
                     "normalized for matching only; raw key values preserved untouched).",
                 ),
+                exact_matched_rows=exact_matched,
+                normalized_matched_rows=norm_matched,
+                applied_canonical=True,
             )
             if _should_upgrade_mode(best_diag, canon_diag, allow_many_to_many=allow_many_to_many):
                 best_mode = "canonical"
@@ -2371,6 +2569,14 @@ def _evaluate_explicit_composite_modes(
             if "canonical" in modes
             else ()
         )
+        exact_matched, norm_matched = _composite_tier_matched_rows(
+            catalog,
+            left_target.relation_name,
+            left_col_names,
+            right_target.relation_name,
+            right_col_names,
+            modes,
+        )
         return _diagnostics_from_key_counts(
             left_id=left_target.target_id,
             right_id=right_target.target_id,
@@ -2382,6 +2588,9 @@ def _evaluate_explicit_composite_modes(
             right_counts=r_cnt,
             right_null_rows=r_null,
             extra_warnings=extra,
+            exact_matched_rows=exact_matched,
+            normalized_matched_rows=norm_matched,
+            applied_canonical="canonical" in modes,
         )
 
     best_modes: tuple[KeyMatchMode, ...] = ("exact",) * n_keys
@@ -2877,3 +3086,106 @@ def describe_for_dashboard(
         link_diagnostics=None,
         warnings=warnings,
     )
+
+
+def compute_entity_overlap_upset(
+    catalog: FabricCatalog,
+    dataset_ids: Sequence[str] | None = None,
+    max_datasets: int = 6,
+) -> dict[str, Any]:
+    """Compute an UpSet-style exclusive-intersection partition of entity IDs across datasets.
+
+    Each dataset contributes the distinct values of its best identifier-like key column.
+    IDs are compared using canonical ID cores only if canonicalization causes no
+    within-dataset collisions; otherwise trimmed/lowercased tokens, otherwise exact values.
+    Intersection counts are an exclusive set partition of the union (nothing is merged
+    silently beyond the reported ``match_mode``).
+    """
+    if dataset_ids is None:
+        records = list(catalog.list_datasets())
+    else:
+        records = [catalog.get_dataset(ds_id) for ds_id in dict.fromkeys(dataset_ids)]
+
+    selected: list[tuple[DatasetRecord, AttributeProfile]] = []
+    for ds in records:
+        key_attrs = _select_candidate_columns(
+            [
+                a
+                for a in ds.attributes
+                if a.is_candidate_key or a.role == "identifier" or a.logical_type == "identifier"
+            ],
+            predicate=_is_primary_link_candidate,
+            limit=1,
+        )
+        if key_attrs:
+            selected.append((ds, key_attrs[0]))
+        if len(selected) >= max(0, max_datasets):
+            break
+
+    raw_values: list[set[str]] = []
+    for ds, attr in selected:
+        quoted_rel = quote_ident(ds.table_name)
+        quoted_col = quote_ident(attr.column_name)
+        rows = catalog.connection.execute(
+            f"SELECT DISTINCT CAST({quoted_col} AS TEXT) AS k "  # noqa: S608
+            f"FROM {quoted_rel} WHERE {quoted_col} IS NOT NULL"
+        ).fetchall()
+        raw_values.append({str(r["k"]) for r in rows})
+
+    def _collides(normalizer: Any) -> bool:
+        return any(len({normalizer(v) for v in vals}) < len(vals) for vals in raw_values)
+
+    def _normalize_normalized(value: str) -> str:
+        return value.strip().lower()
+
+    match_mode: Literal["canonical", "normalized", "exact"]
+    if not _collides(_canonical_id_core):
+        match_mode, normalizer = "canonical", _canonical_id_core
+    elif not _collides(_normalize_normalized):
+        match_mode, normalizer = "normalized", _normalize_normalized
+    else:
+        match_mode, normalizer = "exact", str
+
+    membership: dict[str, set[int]] = {}
+    display: dict[str, str] = {}
+    entity_sets: list[set[str]] = []
+    for idx, vals in enumerate(raw_values):
+        tokens = set()
+        for val in vals:
+            token = normalizer(val)
+            tokens.add(token)
+            membership.setdefault(token, set()).add(idx)
+            if token not in display or val < display[token]:
+                display[token] = val
+        entity_sets.append(tokens)
+
+    regions: dict[tuple[int, ...], list[str]] = {}
+    for token, members in membership.items():
+        regions.setdefault(tuple(sorted(members)), []).append(token)
+
+    intersections: list[dict[str, Any]] = []
+    for members, tokens in regions.items():
+        intersections.append(
+            {
+                "dataset_ids": [selected[i][0].dataset_id for i in members],
+                "count": len(tokens),
+                "degree": len(members),
+                "sample_entities": sorted(display[t] for t in tokens)[:_MAX_UNMATCHED_SAMPLES],
+            }
+        )
+    intersections.sort(key=lambda r: (-r["count"], -r["degree"], r["dataset_ids"]))
+
+    return {
+        "datasets": [
+            {
+                "dataset_id": ds.dataset_id,
+                "name": ds.name,
+                "key_column": attr.column_name,
+                "distinct_entities": len(entity_sets[i]),
+            }
+            for i, (ds, attr) in enumerate(selected)
+        ],
+        "match_mode": match_mode,
+        "total_union_entities": len(membership),
+        "intersections": intersections[:16],
+    }
