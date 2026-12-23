@@ -19,6 +19,8 @@ from labboard_fabric.ingest import (
     ParsedDataset,
     SQLiteType,
     _ingest_bytes_with_timings,
+    _parse_finite_float,
+    extract_header_unit,
 )
 from labboard_fabric.models import (
     AttributeProfile,
@@ -74,6 +76,97 @@ _ID_PREFIXES = (
     "record_id",
 )
 _COMPACT_CODE_RE = re.compile(r"^[A-Za-z0-9._:/-]+$")
+_CAMEL_SPLIT_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
+_HEADER_TOKEN_SPLIT_RE = re.compile(r"[^a-z0-9]+")
+_TEMPORAL_UNITS_LOWER = frozenset(
+    {
+        "ms",
+        "s",
+        "min",
+        "h",
+        "years",
+        "year",
+        "yr",
+        "yrs",
+        "d",
+        "day",
+        "days",
+        "wk",
+        "week",
+        "weeks",
+        "mo",
+        "month",
+        "months",
+        "us",
+        "ns",
+    }
+)
+_TEMPORAL_YEAR_TOKENS = frozenset({"year", "yr"})
+_TEMPORAL_CORE_TOKENS = frozenset(
+    {
+        "time",
+        "timepoint",
+        "timepoints",
+        "timestep",
+        "timesteps",
+        "elapsed",
+        "duration",
+        "timestamp",
+        "followup",
+        "epoch",
+    }
+)
+_TEMPORAL_STEP_TOKENS = frozenset(
+    {
+        "day",
+        "days",
+        "week",
+        "weeks",
+        "month",
+        "months",
+        "hour",
+        "hours",
+        "minute",
+        "minutes",
+        "second",
+        "seconds",
+        "step",
+        "steps",
+    }
+)
+_TEMPORAL_SHORT_AXIS_TOKENS = frozenset({"t", "dt"})
+_TEMPORAL_UNIT_QUALIFIED_TOKENS = frozenset({"incubation", "retention", "latency", "interval"})
+_TEMPORAL_UNIT_NAME_TOKENS = frozenset(
+    {
+        "ms",
+        "msec",
+        "s",
+        "sec",
+        "secs",
+        "min",
+        "mins",
+        "h",
+        "hr",
+        "hrs",
+        "d",
+        "day",
+        "days",
+        "wk",
+        "week",
+        "weeks",
+        "mo",
+        "month",
+        "months",
+        "yr",
+        "yrs",
+        "year",
+        "years",
+    }
+)
+_CENSORED_EXACT_TOKENS = frozenset(
+    {"nd", "n.d.", "lod", "loq", "bloq", "uloq", "bdl", "adl", "bql"}
+)
+_CENSORED_PREFIX_RE = re.compile(r"^[<>]=?\s*(?:\d|\.|lod|loq|uloq|bloq|dl)", re.IGNORECASE)
 _VALID_SQLITE_TYPES = frozenset({"INTEGER", "REAL", "TEXT"})
 _BATCH_PROFILE_CHUNK = 64
 
@@ -137,6 +230,92 @@ def _assign_dashboard_role(
     if logical_type in ("categorical", "boolean"):
         return "dimension"
     return "metadata"
+
+
+def _summarize_finite_array(finite: np.ndarray) -> NumericSummary:
+    p25, median, p75 = np.percentile(finite, (25.0, 50.0, 75.0))
+    return NumericSummary(
+        min=float(np.min(finite)),
+        p25=float(p25),
+        median=float(median),
+        mean=float(np.mean(finite)),
+        p75=float(p75),
+        max=float(np.max(finite)),
+        stddev=float(np.std(finite, ddof=0)),
+    )
+
+
+def _looks_like_censored_token(value: str) -> bool:
+    stripped = value.strip()
+    if not stripped:
+        return False
+    if stripped.lower() in _CENSORED_EXACT_TOKENS:
+        return True
+    return bool(_CENSORED_PREFIX_RE.match(stripped))
+
+
+def _tokenize_header_base(original_name: str, column_name: str) -> list[str]:
+    base_name, _ = extract_header_unit(original_name)
+    split_camel = _CAMEL_SPLIT_RE.sub(" ", base_name)
+    tokens = [tok for tok in _HEADER_TOKEN_SPLIT_RE.split(split_camel.lower()) if tok]
+    if not tokens:
+        split_col = _CAMEL_SPLIT_RE.sub(" ", column_name)
+        tokens = [tok for tok in _HEADER_TOKEN_SPLIT_RE.split(split_col.lower()) if tok]
+    return tokens
+
+
+def _is_temporal_axis(
+    column_name: str,
+    original_name: str,
+    logical_type: LogicalType,
+    role: DashboardRole,
+    unit_hint: UnitHint,
+    numeric_summary: NumericSummary | None,
+) -> bool:
+    if logical_type == "temporal" or role == "temporal":
+        return True
+    if logical_type not in ("integer", "float") or numeric_summary is None:
+        return False
+
+    norm_unit_lower = unit_hint.normalized_unit.lower() if unit_hint.normalized_unit else None
+    has_temporal_unit = norm_unit_lower in _TEMPORAL_UNITS_LOWER
+    if norm_unit_lower is not None and not has_temporal_unit:
+        return False
+
+    tokens = _tokenize_header_base(original_name, column_name)
+    if not tokens:
+        return False
+    token_set = set(tokens)
+
+    # Demographic age (e.g. age_years, age (years)) is not a longitudinal time axis.
+    if "age" in token_set:
+        return False
+
+    # Calendar years (e.g. gapminder.year 1952..2007, penguins.year 2007..2009).
+    if (token_set & _TEMPORAL_YEAR_TOKENS) and (
+        1800.0 <= numeric_summary.min and numeric_summary.max <= 2200.0
+    ):
+        return True
+
+    # Explicit temporal/elapsed header tokens (time, timepoint, elapsed, duration, follow_up).
+    if (token_set & _TEMPORAL_CORE_TOKENS) or {"follow", "up"}.issubset(token_set):
+        return True
+
+    # Explicit step/calendar-unit header tokens (day, week, month, hour, minute, second, step).
+    if token_set & _TEMPORAL_STEP_TOKENS:
+        return True
+
+    # Short time symbols (t, dt) only when paired with a temporal unit.
+    if (token_set & _TEMPORAL_SHORT_AXIS_TOKENS) and (
+        has_temporal_unit or bool(token_set & _TEMPORAL_UNIT_NAME_TOKENS)
+    ):
+        return True
+
+    # Assay/kinetic interval nouns when explicitly tagged with a temporal unit.
+    if has_temporal_unit and (token_set & _TEMPORAL_UNIT_QUALIFIED_TOKENS):
+        return True
+
+    return False
 
 
 class FabricCatalog:
@@ -544,11 +723,16 @@ class FabricCatalog:
             return "text"
 
         sample_query = (
-            f"SELECT CAST({quoted_col} AS TEXT) AS v FROM {quoted_rel} "  # noqa: S608
+            f"SELECT DISTINCT CAST({quoted_col} AS TEXT) AS v FROM {quoted_rel} "  # noqa: S608
             f"WHERE {quoted_col} IS NOT NULL LIMIT 200"
         )
         sample_vals = [str(row["v"]) for row in self._conn.execute(sample_query).fetchall()]
+        if not sample_vals:
+            return "text"
         avg_len = sum(len(v) for v in sample_vals) / len(sample_vals)
+        max_len = max(len(v) for v in sample_vals)
+        has_multiline = any("\n" in v or "\r" in v for v in sample_vals)
+        avg_words = sum(len(v.split()) for v in sample_vals) / len(sample_vals)
         all_compact = all(bool(_COMPACT_CODE_RE.match(v)) and len(v) <= 64 for v in sample_vals)
         is_id_named = _is_identifier_name(column_name, original_name)
 
@@ -559,8 +743,17 @@ class FabricCatalog:
             if any(any(ch.isdigit() for ch in v) for v in sample_vals):
                 return "identifier"
 
-        if n_distinct <= 20 and avg_len <= 40:
-            if n_non_null >= 3 and n_distinct < n_non_null and uniqueness_ratio <= 0.75:
+        # Mixed numeric + censored tokens (e.g. aligned views combining numeric and "<LOD" columns).
+        if any(_parse_finite_float(v) is not None for v in sample_vals) and any(
+            _looks_like_censored_token(v) for v in sample_vals
+        ):
+            return "text"
+
+        is_compact_label = (
+            not has_multiline and avg_len <= 48.0 and max_len <= 100 and avg_words <= 6.0
+        )
+        if is_compact_label:
+            if n_non_null >= 3 and n_distinct < n_non_null and uniqueness_ratio <= 0.85:
                 return "categorical"
             if n_non_null <= 2 and (n_distinct < n_non_null or all_compact):
                 return "categorical"
@@ -711,6 +904,8 @@ class FabricCatalog:
                 logical_type = raw_logical
 
             numeric_summary: NumericSummary | None = None
+            n_censored = 0
+            censored_numeric_summary: NumericSummary | None = None
             if (
                 sqlite_type in ("INTEGER", "REAL")
                 and logical_type in ("integer", "float")
@@ -724,16 +919,36 @@ class FabricCatalog:
                 arr = np.fromiter((row[0] for row in raw_cur), dtype=np.float64, count=n_non_null)
                 finite = arr[np.isfinite(arr)]
                 if finite.size > 0:
-                    p25, median, p75 = np.percentile(finite, (25.0, 50.0, 75.0))
-                    numeric_summary = NumericSummary(
-                        min=float(np.min(finite)),
-                        p25=float(p25),
-                        median=float(median),
-                        mean=float(np.mean(finite)),
-                        p75=float(p75),
-                        max=float(np.max(finite)),
-                        stddev=float(np.std(finite, ddof=0)),
+                    numeric_summary = _summarize_finite_array(finite)
+            elif sqlite_type == "TEXT" and logical_type == "text" and n_non_null >= 2:
+                has_mixed_warning = any(
+                    "Mixed numeric and non-numeric" in w for w in coercion_warnings
+                )
+                maybe_censored = has_mixed_warning or any(
+                    _parse_finite_float(tv.value) is not None
+                    or _looks_like_censored_token(tv.value)
+                    for tv in top_values
+                )
+                if maybe_censored:
+                    txt_query = (
+                        f"SELECT {quoted_col} FROM {quoted_rel} "  # noqa: S608
+                        f"WHERE {quoted_col} IS NOT NULL"
                     )
+                    raw_cur.execute(txt_query)
+                    finite_vals: list[float] = []
+                    non_numeric_count = 0
+                    for (cell,) in raw_cur:
+                        parsed_num = _parse_finite_float(cell)
+                        if parsed_num is not None:
+                            finite_vals.append(parsed_num)
+                        else:
+                            non_numeric_count += 1
+                    n_numeric = len(finite_vals)
+                    if non_numeric_count > 0 and n_numeric >= 2 and (n_numeric / n_non_null) >= 0.5:
+                        finite_arr = np.asarray(finite_vals, dtype=np.float64)
+                        n_censored = non_numeric_count
+                        censored_numeric_summary = _summarize_finite_array(finite_arr)
+                        n_zero = int(np.count_nonzero(finite_arr == 0.0))
 
             is_candidate_key = (
                 n_total > 0
@@ -750,6 +965,25 @@ class FabricCatalog:
             )
 
             role = _assign_dashboard_role(logical_type, is_candidate_key, role_override)
+
+            is_discrete_groupable = (
+                (role == "dimension" and n_non_null > 0)
+                or (logical_type == "boolean" and n_non_null > 0)
+                or (
+                    sqlite_type == "INTEGER"
+                    and logical_type == "integer"
+                    and 2 <= n_distinct <= 15
+                    and n_non_null > n_distinct
+                )
+            )
+            is_temporal_axis = _is_temporal_axis(
+                column_name,
+                original_name,
+                logical_type,
+                role,
+                unit_hint,
+                numeric_summary,
+            )
 
             profiles.append(
                 AttributeProfile(
@@ -770,7 +1004,11 @@ class FabricCatalog:
                     null_ratio=null_ratio,
                     uniqueness_ratio=uniqueness_ratio,
                     is_candidate_key=is_candidate_key,
+                    is_discrete_groupable=is_discrete_groupable,
+                    is_temporal_axis=is_temporal_axis,
                     numeric_summary=numeric_summary,
+                    n_censored=n_censored,
+                    censored_numeric_summary=censored_numeric_summary,
                     top_values=top_values,
                     coercion_warnings=coercion_warnings,
                 )

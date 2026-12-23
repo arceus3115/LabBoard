@@ -79,7 +79,11 @@ class AttributeProfile(BaseModel):
     null_ratio: float
     uniqueness_ratio: float
     is_candidate_key: bool
+    is_discrete_groupable: bool = False
+    is_temporal_axis: bool = False
     numeric_summary: NumericSummary | None = None
+    n_censored: int = 0
+    censored_numeric_summary: NumericSummary | None = None
     top_values: tuple[ValueFrequency, ...] = ()
     coercion_warnings: tuple[str, ...] = ()
 
