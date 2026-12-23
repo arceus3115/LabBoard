@@ -1154,11 +1154,40 @@ class LabBoardMiddleware:
                     return self._handle_upload(headers, body)
                 if path == "/api/datasets/demo":
                     return _json_response(201, self.load_demo_study())
+                if path == "/api/views/align/plan":
+                    payload = self._parse_json_body(body)
+                    ds_ids = payload.get("dataset_ids")
+                    with self._lock:
+                        plan = self._workspace.plan_alignment(
+                            ds_ids,
+                            view_id=payload.get("view_id"),
+                            title=payload.get("title"),
+                            allow_unit_mismatch=bool(payload.get("allow_unit_mismatch", False)),
+                            include_unmapped_attributes=bool(
+                                payload.get("include_unmapped_attributes", True)
+                            ),
+                            min_score=float(payload.get("min_score", 0.45)),
+                            replace_existing=bool(payload.get("replace_existing", False)),
+                        )
+                        return _json_response(200, plan)
                 if path == "/api/views/align":
                     payload = self._parse_json_body(body)
-                    spec = AlignmentSpec.model_validate(payload)
                     with self._lock:
-                        desc = self._workspace.create_aligned_view(spec)
+                        if "aligned_attributes" in payload and "view_id" in payload:
+                            spec = AlignmentSpec.model_validate(payload)
+                            desc = self._workspace.create_aligned_view(spec)
+                        else:
+                            desc = self._workspace.auto_align_datasets(
+                                payload.get("dataset_ids"),
+                                view_id=payload.get("view_id"),
+                                title=payload.get("title"),
+                                allow_unit_mismatch=bool(payload.get("allow_unit_mismatch", False)),
+                                include_unmapped_attributes=bool(
+                                    payload.get("include_unmapped_attributes", True)
+                                ),
+                                min_score=float(payload.get("min_score", 0.45)),
+                                replace_existing=bool(payload.get("replace_existing", False)),
+                            )
                         return _json_response(
                             201,
                             {
@@ -1166,6 +1195,28 @@ class LabBoardMiddleware:
                                 "workspace": self._workspace_snapshot(),
                             },
                         )
+                if path == "/api/views/link/plan":
+                    payload = self._parse_json_body(body)
+                    left_id = str(payload.get("left_id", "")).strip()
+                    right_id = str(payload.get("right_id", "")).strip()
+                    if not left_id or not right_id:
+                        raise SchemaAlignmentError("Both left_id and right_id are required.")
+                    join_type_raw = str(payload.get("join_type", "left")).strip().lower()
+                    if join_type_raw not in ("left", "inner"):
+                        raise SchemaAlignmentError(f"Unsupported join_type: {join_type_raw!r}")
+                    with self._lock:
+                        plan = self._workspace.plan_entity_link(
+                            left_id,
+                            right_id,
+                            view_id=payload.get("view_id"),
+                            title=payload.get("title"),
+                            left_keys=payload.get("left_keys"),
+                            right_keys=payload.get("right_keys"),
+                            join_type=join_type_raw,  # type: ignore[arg-type]
+                            allow_many_to_many=bool(payload.get("allow_many_to_many", False)),
+                            replace_existing=bool(payload.get("replace_existing", False)),
+                        )
+                        return _json_response(200, plan)
                 if path == "/api/views/link/preview":
                     payload = self._parse_json_body(body)
                     spec = EntityLinkSpec.model_validate(payload)
@@ -1174,9 +1225,40 @@ class LabBoardMiddleware:
                         return _json_response(200, {"diagnostics": diag.model_dump()})
                 if path == "/api/views/link":
                     payload = self._parse_json_body(body)
-                    spec = EntityLinkSpec.model_validate(payload)
                     with self._lock:
-                        desc = self._workspace.create_linked_view(spec)
+                        if (
+                            "view_id" in payload
+                            and "left_keys" in payload
+                            and "right_keys" in payload
+                            and not payload.get("canonicalize_keys")
+                        ):
+                            spec = EntityLinkSpec.model_validate(payload)
+                            desc = self._workspace.create_linked_view(spec)
+                        else:
+                            left_id = str(payload.get("left_id", "")).strip()
+                            right_id = str(payload.get("right_id", "")).strip()
+                            if not left_id or not right_id:
+                                raise SchemaAlignmentError(
+                                    "Both left_id and right_id are required."
+                                )
+                            join_type_raw = str(payload.get("join_type", "left")).strip().lower()
+                            if join_type_raw not in ("left", "inner"):
+                                raise SchemaAlignmentError(
+                                    f"Unsupported join_type: {join_type_raw!r}"
+                                )
+                            desc = self._workspace.create_auto_linked_view(
+                                left_id,
+                                right_id,
+                                view_id=payload.get("view_id"),
+                                title=payload.get("title"),
+                                left_keys=payload.get("left_keys"),
+                                right_keys=payload.get("right_keys"),
+                                join_type=join_type_raw,  # type: ignore[arg-type]
+                                allow_many_to_many=bool(payload.get("allow_many_to_many", False)),
+                                replace_existing=bool(payload.get("replace_existing", False)),
+                                canonicalize_keys=payload.get("canonicalize_keys"),
+                                right_prefix=payload.get("right_prefix"),
+                            )
                         return _json_response(
                             201,
                             {

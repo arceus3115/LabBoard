@@ -502,6 +502,104 @@ def test_full_dataset_visibility_analytics_spearman_temporal_categorical_and_cen
         mw.close()
 
 
+def test_auto_align_and_link_plan_and_materialize_endpoints() -> None:
+    """Verify /api/views/align/plan, /api/views/link/plan, and 1-click auto materialization."""
+    mw = LabBoardMiddleware(":memory:")
+    try:
+        # Upload demo study (site_alpha_mri, site_beta_mri with TR ms vs s, clinical_assay).
+        st_demo, _ = _dispatch_json_post(mw, "/api/datasets/demo", {})
+        assert st_demo == 201
+
+        # 1. Plan alignment across site_alpha_mri & site_beta_mri: auto-matches compatible cols
+        #    and separates TR (ms vs s) into unit_conflicts without blocking.
+        st_plan, plan = _dispatch_json_post(
+            mw,
+            "/api/views/align/plan",
+            {"dataset_ids": ["site_alpha_mri", "site_beta_mri"]},
+        )
+        assert st_plan == 200
+        assert plan["can_materialize"] is True
+        assert len(plan["unit_conflicts"]) >= 1
+        assert plan["spec"]["aligned_attributes"]
+
+        # 1-click auto align without manual view_id or aligned_attributes creates view cleanly.
+        st_auto_a, auto_a = _dispatch_json_post(
+            mw,
+            "/api/views/align",
+            {"dataset_ids": ["site_alpha_mri", "site_beta_mri"]},
+        )
+        assert st_auto_a == 201
+        aligned_id = auto_a["descriptor"]["target_id"]
+        assert auto_a["descriptor"]["row_count"] == 34
+
+        # Second auto-align allocates a unique non-colliding view_id automatically.
+        st_auto_a2, auto_a2 = _dispatch_json_post(
+            mw,
+            "/api/views/align",
+            {"dataset_ids": ["site_alpha_mri", "site_beta_mri"]},
+        )
+        assert st_auto_a2 == 201
+        assert auto_a2["descriptor"]["target_id"] != aligned_id
+
+        # 2. Plan & auto-materialize link from aligned MRI view to clinical_assay.
+        st_lplan, lplan = _dispatch_json_post(
+            mw,
+            "/api/views/link/plan",
+            {"left_id": aligned_id, "right_id": "clinical_assay"},
+        )
+        assert st_lplan == 200
+        assert lplan["diagnostics"]["cardinality"] == "1:1"
+        assert lplan["diagnostics"]["left_matched_rows"] == 30
+        assert lplan["summary"]
+
+        st_auto_l, auto_l = _dispatch_json_post(
+            mw,
+            "/api/views/link",
+            {"left_id": aligned_id, "right_id": "clinical_assay"},
+        )
+        assert st_auto_l == 201
+        assert auto_l["descriptor"]["row_count"] == 34
+
+        # 3. Canonical ID matching (SUB-0042 <-> 0042) & composite keys (subject_id + visit).
+        left_long = (
+            b"subject_code,visit,mri_score\n"
+            b"SUB-0001,V1,10.5\nSUB-0001,V2,11.2\n"
+            b"SUB-0002,V1,9.8\nSUB-0002,V2,10.1\n"
+        )
+        right_long = (
+            b"participant_id,visit,assay_val\n0001,V1,4.2\n0001,V2,3.9\n0002,V1,5.1\n0002,V2,4.8\n"
+        )
+        ctype, body = _encode_multipart(
+            fields=[],
+            files=[
+                ("files", "long_left.csv", left_long, "text/csv"),
+                ("files", "long_right.csv", right_long, "text/csv"),
+            ],
+        )
+        up = mw.dispatch("POST", "/api/datasets/upload", {"Content-Type": ctype}, body)
+        assert up.status == 201
+
+        st_cplan, cplan = _dispatch_json_post(
+            mw,
+            "/api/views/link/plan",
+            {"left_id": "long_left", "right_id": "long_right"},
+        )
+        assert st_cplan == 200
+        assert cplan["diagnostics"]["cardinality"] == "1:1"
+        assert len(cplan["spec"]["left_keys"]) == 2
+        assert cplan["diagnostics"]["left_matched_rows"] == 4
+
+        st_clink, clink = _dispatch_json_post(
+            mw,
+            "/api/views/link",
+            {"left_id": "long_left", "right_id": "long_right"},
+        )
+        assert st_clink == 201
+        assert clink["descriptor"]["row_count"] == 4
+    finally:
+        mw.close()
+
+
 def test_live_http_server_loopback_transport() -> None:
     """Verify real ThreadingHTTPServer TCP loopback transport when sockets are allowed."""
     mw = LabBoardMiddleware(":memory:")

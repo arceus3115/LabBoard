@@ -3024,6 +3024,10 @@
 
       const aligned = (plan.spec && plan.spec.aligned_attributes) || [];
       const conflicts = plan.unit_conflicts || [];
+      const unmappedCount = Object.values(plan.unmapped_attributes || {}).reduce(
+        (acc, cols) => acc + (Array.isArray(cols) ? cols.length : 0),
+        0
+      );
       const conceptNames = aligned.map((a) => a.concept_name);
       const summaryParts = [];
       if (conceptNames.length > 0) {
@@ -3033,11 +3037,17 @@
             : `${conceptNames.slice(0, 6).join(", ")} (+${conceptNames.length - 6} more)`;
         summaryParts.push(`Auto-matched ${conceptNames.length} columns: ${preview}`);
       } else {
-        summaryParts.push("No shared column concepts auto-matched (exclusive columns will still be stacked).");
+        summaryParts.push("No shared column concepts auto-matched.");
+      }
+      if (unmappedCount > 0) {
+        summaryParts.push(`${unmappedCount} exclusive cols preserved`);
       }
       if (conflicts.length > 0) {
         const conflictSummary = conflicts
-          .map((c) => c.concept_name || c.left_attribute || "unit conflict")
+          .map((c) => {
+            const unitVals = c.units ? Object.values(c.units).join(" vs ") : "";
+            return unitVals ? `${c.concept_name} (${unitVals})` : c.concept_name || "unit conflict";
+          })
           .join(", ");
         summaryParts.push(`Unit conflict gated: ${conflictSummary}`);
         el.alignMismatchWrap.hidden = false;
@@ -3144,7 +3154,9 @@
       const lk = spec.left_keys.length > 1 ? `(${spec.left_keys.join(", ")})` : spec.left_keys[0];
       const rk = spec.right_keys.length > 1 ? `(${spec.right_keys.join(", ")})` : spec.right_keys[0];
       const pct = Math.round(diag.left_coverage_ratio * 100);
-      el.linkPlanSummary.textContent = `${lk} ↔ ${rk} · ${diag.cardinality} · ${pct}% matched (${diag.left_matched_rows}/${diag.left_rows} rows)`;
+      el.linkPlanSummary.textContent =
+        plan.summary ||
+        `${lk} ↔ ${rk} · ${diag.cardinality} · ${pct}% matched (${diag.left_matched_rows}/${diag.left_rows} rows)`;
 
       if (diag.fan_out_detected || diag.cardinality === "M:N") {
         el.linkMnWrap.hidden = false;
@@ -3252,18 +3264,19 @@
     try {
       const customTitle = el.alignTitle.value.trim();
       const allowMismatch = el.alignAllowMismatch.checked;
-      let payload;
+      const allConceptBoxes = Array.from(
+        el.alignSuggestionsList.querySelectorAll('input[type="checkbox"]')
+      );
+      const userCustomizedCols =
+        allConceptBoxes.length > 0 && allConceptBoxes.some((cb) => !cb.checked);
 
-      if (state.alignPlan && state.alignPlan.spec) {
+      let payload;
+      if (userCustomizedCols && state.alignPlan && state.alignPlan.spec) {
         const checkedIdx = new Set(
-          Array.from(el.alignSuggestionsList.querySelectorAll('input[type="checkbox"]:checked')).map(
-            (cb) => Number(cb.dataset.index)
-          )
+          allConceptBoxes.filter((cb) => cb.checked).map((cb) => Number(cb.dataset.index))
         );
         const alignedAttrs = (state.alignPlan.spec.aligned_attributes || []).filter((_, i) =>
-          checkedIdx.size > 0 || el.alignSuggestionsList.children.length === 0
-            ? checkedIdx.has(i) || el.alignSuggestionsList.querySelectorAll('input[type="checkbox"]').length === 0
-            : false
+          checkedIdx.has(i)
         );
         payload = {
           view_id: state.alignPlan.spec.view_id,
@@ -3278,10 +3291,10 @@
       } else {
         payload = {
           dataset_ids: dsIds,
-          title: customTitle || undefined,
           allow_unit_mismatch: allowMismatch,
           include_unmapped_attributes: true,
         };
+        if (customTitle) payload.title = customTitle;
       }
 
       const data = await apiJson("/api/views/align", {
@@ -3325,12 +3338,6 @@
       if (overrideKeys) {
         payload.left_keys = [el.linkLeftKey.value];
         payload.right_keys = [el.linkRightKey.value];
-      } else if (state.linkPlan && state.linkPlan.spec) {
-        payload.view_id = state.linkPlan.spec.view_id;
-        payload.title = customTitle || state.linkPlan.spec.title;
-        payload.left_keys = state.linkPlan.spec.left_keys;
-        payload.right_keys = state.linkPlan.spec.right_keys;
-        payload.normalize_keys = state.linkPlan.spec.normalize_keys;
       }
 
       const data = await apiJson("/api/views/link", {
