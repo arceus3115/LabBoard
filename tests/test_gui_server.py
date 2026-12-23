@@ -67,13 +67,33 @@ def test_static_frontend_security_accessibility_and_monochrome_invariants() -> N
     css_text = (STATIC_DIR / "styles.css").read_text(encoding="utf-8")
     js_text = (STATIC_DIR / "app.js").read_text(encoding="utf-8")
 
-    # HTML accessibility and color-scheme invariants.
+    # HTML accessibility, layout simplification, and color-scheme invariants.
     assert '<meta name="color-scheme" content="light dark">' in html_text
     assert html_text.count("<h1") == 1
     assert html_text.count("<main") == 1
     assert 'role="tablist"' in html_text
     assert 'hidden="until-found"' in html_text
     assert not _INLINE_HANDLER_RE.search(html_text)
+
+    # Removed clutter strings from header, footer, [00], and [03].
+    assert "Local-first ingestion" not in html_text
+    assert "STRICT SCIENTIFIC BOUNDARY" not in html_text
+    assert "CSV &middot; TSV &middot; XLSX/XLSM" not in html_text
+    assert "UNIT-GATED" not in html_text
+    assert "M:N FAN-OUT BLOCKED BY DEFAULT" not in html_text
+
+    # Single collapsible bottom Logs & Diagnostics drawer replaces scattered banners/warning boxes.
+    assert 'id="logs-drawer"' in html_text
+    for removed_id in ("status-banner", "error-banner", "dist-warnings", "schema-warnings-host"):
+        assert f'id="{removed_id}"' not in html_text
+
+    # [02] and [04] table captions are visually hidden for screen readers only.
+    assert 'id="schema-table-caption" class="visually-hidden"' in html_text
+    assert 'id="rows-table-caption" class="visually-hidden"' in html_text
+
+    # Critical CSS [hidden] rule prevents display: flex from overriding hidden panels.
+    assert '[hidden]:not([hidden="until-found"])' in css_text
+    assert "display: none !important;" in css_text
 
     # Zero external network URLs (only standard W3C SVG XML namespace permitted).
     for asset_text in (html_text, css_text, js_text):
@@ -371,6 +391,213 @@ def test_many_to_many_guard_constant_predictor_upload_limits_and_file_reset(
         assert err_no_confirm["error"]["type"] == "ResetConfirmationRequired"
     finally:
         file_mw.close()
+
+
+def test_full_dataset_visibility_analytics_spearman_temporal_categorical_and_censored() -> None:
+    """Verify full-dataset stats, Spearman rho, log hint, temporal, categorical, and <LOD."""
+    mw = LabBoardMiddleware(":memory:")
+    try:
+        # 1. 2,400-row dataset where rows 0..1499 have a flat/weak pattern while rows 1500..2399
+        # carry a strong nonlinear monotonic curve (spanning >50x) + discrete quality 3..8
+        # + 14 countries with uneven counts + calendar years 1990..2009.
+        lines = ["country,year,quality,gdp_per_cap,life_exp,assay_lod"]
+        # Make Country_11..Country_14 much more frequent than Country_01..Country_04
+        # so top-10 by count differs from alphabetical first 10.
+        weighted_countries = (
+            ["Country_14"] * 5
+            + ["Country_13"] * 5
+            + ["Country_12"] * 4
+            + ["Country_11"] * 4
+            + [f"Country_{i:02d}" for i in range(5, 11)] * 2
+            + [f"Country_{i:02d}" for i in range(1, 5)]
+        )
+        for idx in range(2400):
+            country = weighted_countries[idx % len(weighted_countries)]
+            year = 1990 + (idx % 20)
+            quality = 3 + (idx % 6)
+            # Monotonic positive x spanning 100..100000 (1000x > 50x)
+            if idx < 1500:
+                gdp = 100.0 + (idx % 100) * 5.0
+                life = 50.0 + (idx % 100) * 0.01 + quality * 2.0
+            else:
+                step = idx - 1499  # 1..900
+                gdp = 100.0 * (1000.0 ** (step / 900.0))
+                life = 45.0 + 12.0 * (step / 900.0) ** 0.35 + quality * 2.0
+            assay = "<LOD" if idx % 10 == 0 else f"{(1.5 + (idx % 7) * 0.4):.2f}"
+            lines.append(f"{country},{year},{quality},{gdp:.3f},{life:.3f},{assay}")
+
+        csv_bytes = ("\n".join(lines) + "\n").encode("utf-8")
+        ctype, body = _encode_multipart(
+            fields=[],
+            files=[("files", "broad_study.csv", csv_bytes, "text/csv")],
+        )
+        up = mw.dispatch("POST", "/api/datasets/upload", {"Content-Type": ctype}, body)
+        assert up.status == 201
+
+        vis_resp = mw.dispatch("GET", "/api/targets/broad_study/visibility?limit=1500", {})
+        assert vis_resp.status == 200
+        vis = json.loads(vis_resp.body.decode("utf-8"))
+
+        assert vis["total_rows"] == 2400
+        assert vis["returned_rows"] == 1500
+        assert vis["rows_sampled"] is True
+
+        # Exact full-dataset numeric association with Spearman rho + log X recommendation.
+        num_by_pair = {(a["x_col"], a["y_col"]): a for a in vis["numeric_associations"]}
+        gdp_life = num_by_pair[("gdp_per_cap", "life_exp")]
+        assert gdp_life["n_paired"] == 2400
+        assert gdp_life["fit_available"] is True
+        assert gdp_life["spearman_rho"] is not None
+        assert gdp_life["spearman_rho"] > gdp_life["r"]
+        assert gdp_life["x_log_recommended"] is True
+
+        # Discrete integer quality (3..8) appears in grouped_associations in natural order.
+        grp_by_pair = {(g["group_col"], g["measure_col"]): g for g in vis["grouped_associations"]}
+        qual_life = grp_by_pair[("quality", "life_exp")]
+        assert [g["group"] for g in qual_life["groups"]] == ["3", "4", "5", "6", "7", "8"]
+        assert qual_life["n_valid"] == 2400
+        assert qual_life["groups_truncated"] is False
+
+        # High-cardinality country (14 groups) shows top 10 by count, including Country_14 first!
+        country_life = grp_by_pair[("country", "life_exp")]
+        assert country_life["total_groups"] == 14
+        assert country_life["n_groups"] == 10
+        assert country_life["groups_truncated"] is True
+        shown_countries = [g["group"] for g in country_life["groups"]]
+        assert "Country_14" in shown_countries
+        assert "Country_13" in shown_countries
+
+        # Temporal trend over calendar year (1990..2009) works cleanly.
+        temp_cols = {t["time_col"] for t in vis["temporal_associations"]}
+        assert "year" in temp_cols
+
+        # Full-dataset histograms include censored <LOD assay column without silent coercion.
+        hists = vis["histograms"]
+        assert sum(b["count"] for b in hists["gdp_per_cap"]["bins"]) == 2400
+        assert hists["assay_lod"]["is_censored"] is True
+        assert hists["assay_lod"]["n_censored"] == 240
+        assert sum(b["count"] for b in hists["assay_lod"]["bins"]) == 2160
+
+        # 2. Pure categorical dataset (2 dimensions, 0 measures) yields categorical_associations.
+        cat_csv = (
+            b"species,island\n"
+            b"Adelie,Torgersen\nAdelie,Torgersen\nAdelie,Biscoe\n"
+            b"Gentoo,Biscoe\nGentoo,Biscoe\nGentoo,Biscoe\n"
+            b"Chinstrap,Dream\nChinstrap,Dream\n"
+        )
+        ctype2, body2 = _encode_multipart(
+            fields=[],
+            files=[("files", "cat_only.csv", cat_csv, "text/csv")],
+        )
+        up2 = mw.dispatch("POST", "/api/datasets/upload", {"Content-Type": ctype2}, body2)
+        assert up2.status == 201
+        cat_vis_resp = mw.dispatch("GET", "/api/targets/cat_only/visibility", {})
+        assert cat_vis_resp.status == 200
+        cat_vis = json.loads(cat_vis_resp.body.decode("utf-8"))
+        assert len(cat_vis["categorical_associations"]) == 1
+        ca = cat_vis["categorical_associations"][0]
+        assert ca["cramers_v"] > 0.5
+        assert ca["n_valid"] == 8
+    finally:
+        mw.close()
+
+
+def test_auto_align_and_link_plan_and_materialize_endpoints() -> None:
+    """Verify /api/views/align/plan, /api/views/link/plan, and 1-click auto materialization."""
+    mw = LabBoardMiddleware(":memory:")
+    try:
+        # Upload demo study (site_alpha_mri, site_beta_mri with TR ms vs s, clinical_assay).
+        st_demo, _ = _dispatch_json_post(mw, "/api/datasets/demo", {})
+        assert st_demo == 201
+
+        # 1. Plan alignment across site_alpha_mri & site_beta_mri: auto-matches compatible cols
+        #    and separates TR (ms vs s) into unit_conflicts without blocking.
+        st_plan, plan = _dispatch_json_post(
+            mw,
+            "/api/views/align/plan",
+            {"dataset_ids": ["site_alpha_mri", "site_beta_mri"]},
+        )
+        assert st_plan == 200
+        assert plan["can_materialize"] is True
+        assert len(plan["unit_conflicts"]) >= 1
+        assert plan["spec"]["aligned_attributes"]
+
+        # 1-click auto align without manual view_id or aligned_attributes creates view cleanly.
+        st_auto_a, auto_a = _dispatch_json_post(
+            mw,
+            "/api/views/align",
+            {"dataset_ids": ["site_alpha_mri", "site_beta_mri"]},
+        )
+        assert st_auto_a == 201
+        aligned_id = auto_a["descriptor"]["target_id"]
+        assert auto_a["descriptor"]["row_count"] == 34
+
+        # Second auto-align allocates a unique non-colliding view_id automatically.
+        st_auto_a2, auto_a2 = _dispatch_json_post(
+            mw,
+            "/api/views/align",
+            {"dataset_ids": ["site_alpha_mri", "site_beta_mri"]},
+        )
+        assert st_auto_a2 == 201
+        assert auto_a2["descriptor"]["target_id"] != aligned_id
+
+        # 2. Plan & auto-materialize link from aligned MRI view to clinical_assay.
+        st_lplan, lplan = _dispatch_json_post(
+            mw,
+            "/api/views/link/plan",
+            {"left_id": aligned_id, "right_id": "clinical_assay"},
+        )
+        assert st_lplan == 200
+        assert lplan["diagnostics"]["cardinality"] == "1:1"
+        assert lplan["diagnostics"]["left_matched_rows"] == 30
+        assert lplan["summary"]
+
+        st_auto_l, auto_l = _dispatch_json_post(
+            mw,
+            "/api/views/link",
+            {"left_id": aligned_id, "right_id": "clinical_assay"},
+        )
+        assert st_auto_l == 201
+        assert auto_l["descriptor"]["row_count"] == 34
+
+        # 3. Canonical ID matching (SUB-0042 <-> 0042) & composite keys (subject_id + visit).
+        left_long = (
+            b"subject_code,visit,mri_score\n"
+            b"SUB-0001,V1,10.5\nSUB-0001,V2,11.2\n"
+            b"SUB-0002,V1,9.8\nSUB-0002,V2,10.1\n"
+        )
+        right_long = (
+            b"participant_id,visit,assay_val\n0001,V1,4.2\n0001,V2,3.9\n0002,V1,5.1\n0002,V2,4.8\n"
+        )
+        ctype, body = _encode_multipart(
+            fields=[],
+            files=[
+                ("files", "long_left.csv", left_long, "text/csv"),
+                ("files", "long_right.csv", right_long, "text/csv"),
+            ],
+        )
+        up = mw.dispatch("POST", "/api/datasets/upload", {"Content-Type": ctype}, body)
+        assert up.status == 201
+
+        st_cplan, cplan = _dispatch_json_post(
+            mw,
+            "/api/views/link/plan",
+            {"left_id": "long_left", "right_id": "long_right"},
+        )
+        assert st_cplan == 200
+        assert cplan["diagnostics"]["cardinality"] == "1:1"
+        assert len(cplan["spec"]["left_keys"]) == 2
+        assert cplan["diagnostics"]["left_matched_rows"] == 4
+
+        st_clink, clink = _dispatch_json_post(
+            mw,
+            "/api/views/link",
+            {"left_id": "long_left", "right_id": "long_right"},
+        )
+        assert st_clink == 201
+        assert clink["descriptor"]["row_count"] == 4
+    finally:
+        mw.close()
 
 
 def test_live_http_server_loopback_transport() -> None:
