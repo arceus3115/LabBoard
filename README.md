@@ -45,6 +45,18 @@ flowchart LR
 
 ---
 
+## Installation
+
+Install `labboard-fabric` in editable mode from the repository root (requires Python 3.12+):
+
+```bash
+pip install -e .
+```
+
+Or run scripts and examples directly with `PYTHONPATH=src` without installing.
+
+---
+
 ## Quickstart (`FabricWorkspace`)
 
 Use `FabricWorkspace` to ingest multi-machine datasets, inspect cataloged attributes, align compatible concepts vertically, link cohort metadata horizontally, and read uniform dashboard descriptors:
@@ -125,16 +137,16 @@ with FabricWorkspace(":memory:") as ws:
 
 ## Roadmap
 
-| Milestone | Focus | Key Exit Criteria |
-| :--- | :--- | :--- |
-| **Core Fabric** | `labboard_fabric` (Layers 1–3) | Multi-format ingestion (`CSV`/`TSV`/`XLSX`/`JSON` + BIDS sidecars), SQLite + NumPy catalog, vertical alignments, horizontal entity links, and uniform `OrganizedViewDescriptor`. |
-| **M0** | Browser Feasibility | Offline run with zero network egress, DuckDB-Wasm ↔ Pyodide Arrow handoff, `allotropy` and export benchmarks. |
-| **M1** | Repeat Workflow | Two-click mapping preview, Home + Group Tabs, recipe save/replay, strict unit-conflict gating. |
-| **M2** | Expanded Ingestion | Tier 1 native ASM (`allotropy`), Tier 2 messy spreadsheet & 96/384-well matrix un-collapsing, Tier 3 replay contract. |
-| **M3** | Dashboards & Recipes | 3–5 ranked Home views, versioned data-free JSON Recipe schema, multi-layout replay verification. |
-| **M4** | Validated Analyses | Error bars (SD/SEM/95% CI), assumption-checked t-test/ANOVA, OLS regression, 4PL/5PL dose-response, Kaplan–Meier. |
-| **M5** | Reproducibility & Exports | One-click Python script export verified against browser outputs; `SVG`, `PDF`, and `300-DPI PNG` verification. |
-| **M6** | Domain Pilot & Release | 15 bench scientists in one pilot domain; zero silent errors or data egress before release. |
+| Milestone | Status | Focus | Key Exit Criteria |
+| :--- | :--- | :--- | :--- |
+| **Core Fabric** | Implemented | `labboard_fabric` (Layers 1–3) | Multi-format ingestion (`CSV`/`TSV`/`XLSX`/`JSON` + BIDS sidecars), SQLite + NumPy catalog, vertical alignments, horizontal entity links, and uniform `OrganizedViewDescriptor`. |
+| **M0** | Planned | Browser Feasibility | Offline run with zero network egress, DuckDB-Wasm ↔ Pyodide Arrow handoff, `allotropy` and export benchmarks. |
+| **M1** | Planned | Repeat Workflow | Two-click mapping preview, Home + Group Tabs, recipe save/replay, strict unit-conflict gating. |
+| **M2** | Planned | Expanded Ingestion | Tier 1 native ASM (`allotropy`), Tier 2 messy spreadsheet & 96/384-well matrix un-collapsing, Tier 3 replay contract. |
+| **M3** | Planned | Dashboards & Recipes | 3–5 ranked Home views, versioned data-free JSON Recipe schema, multi-layout replay verification. |
+| **M4** | Planned | Validated Analyses | Error bars (SD/SEM/95% CI), assumption-checked t-test/ANOVA, OLS regression, 4PL/5PL dose-response, Kaplan–Meier. |
+| **M5** | Planned | Reproducibility & Exports | One-click Python script export verified against browser outputs; `SVG`, `PDF`, and `300-DPI PNG` verification. |
+| **M6** | Planned | Domain Pilot & Release | 15 bench scientists in one pilot domain; zero silent errors or data egress before release. |
 
 ---
 
@@ -151,7 +163,14 @@ LabBoard/
 │   └── research/
 │       └── heterogeneous-data-fabric.md     # Multi-machine heterogeneity, standards, & stack evaluation
 ├── src/
-│   └── labboard_fabric/                     # Ingestion, SQLite catalog, profiling, organization & workspace
+│   └── labboard_fabric/                     # Core Python package
+│       ├── __init__.py                      # Public package exports
+│       ├── catalog.py                       # SQLite catalog, raw tables, & NumPy profiler
+│       ├── exceptions.py                    # Domain-specific errors (UnitConflictError, LinkIntegrityError)
+│       ├── ingest.py                        # Multi-format & BIDS sidecar ingestion
+│       ├── models.py                        # Pydantic v2 specs, profiles, & descriptors
+│       ├── organize.py                      # Alignment, entity linking, & dashboard descriptors
+│       └── workspace.py                     # High-level FabricWorkspace facade
 ├── scripts/
 │   ├── setup-hooks.sh                       # One-time local Git hook activation & toolchain check
 │   └── hygiene/                             # Modular secrets, file, lint, test, and vuln checkers

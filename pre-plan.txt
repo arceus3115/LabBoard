@@ -13,7 +13,7 @@
 ### Cycle 1: The Market Gap & Why "Any Lab, Any Data" Usually Fails
 - **Question:** Scientists already have GraphPad Prism, Excel, R, Python, and BioRender. Why is "stick data in -> visualize" still painful, and who is actually underserved?
 - **Research & Findings:** Today's lab software market is sharply split:
-  - **Point-and-click desktop tools** like **GraphPad Prism** ($1,000+/yr commercial, steep licensing for smaller labs) and **OriginPro** excel at publication-ready stats and curve fitting, while free alternatives like **JASP** and **jamovi** cover basic statistics.
+  - **Point-and-click desktop tools** like **GraphPad Prism** (~$520–$530/yr commercial Standard, ~$260–$265/yr academic, ~$142/yr student; perpetual ~$1,800 academic / ~$4,200 corporate) and **OriginPro** excel at publication-ready stats and curve fitting, while free alternatives like **JASP** and **jamovi** cover basic statistics.
   - **Code-first stacks** (Python/Jupyter, R/ggplot2) are free and flexible but require programming fluency and constant environment troubleshooting.
   - **Emerging AI/LIMS tools** like **Cypher AI** highlight the real bottleneck: across repeated assays, the hardest job isn't drawing one chart—it's avoiding manual reformatting and rerunning the *same* analysis cleanly on every new plate or batch.
 - **Pivot & Answer:** Don't build a generic BI dashboard (like Tableau) or a full LIMS. Position LabBoard as **"Drop-in Assay Visibility"**: a dead-simple bridge between raw instrument exports (CSVs, Excel sheets, plate-reader dumps) and repeatable, publication-grade visual summaries.

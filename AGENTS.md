@@ -25,6 +25,7 @@ It ingests multi-format instrument exports and metadata tables, catalogs their a
 | [README.md](README.md) | Project overview, architecture diagram, `FabricWorkspace` quickstart, and hygiene workflow. |
 | [docs/architecture/data-agnostic-fabric.md](docs/architecture/data-agnostic-fabric.md) | Three-layer `labboard_fabric` architecture, data contracts, organization views, and future DuckDB/Pyodide evolution. |
 | [docs/research/heterogeneous-data-fabric.md](docs/research/heterogeneous-data-fabric.md) | Multi-machine dataset analysis, scientific boundary, standards synthesis (BIDS, Frictionless, Schema-on-Read), and runtime stack evaluation. |
+| [docs/research/alternatives-and-licensing.md](docs/research/alternatives-and-licensing.md) | Alternative tools comparison, free/open-source license matrix (and traps to avoid), and high-leverage technical decisions for `M0`–`M5`. |
 | [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md) | Milestone breakdown (`M0`–`M6`), acceptance criteria, and browser feasibility checks. |
 | [pre-plan.txt](pre-plan.txt) | Product exploration, user segments, and early feasibility notes. |
 | [ideas.txt](ideas.txt) | Original multi-stage analysis and group-tab visibility concepts. |

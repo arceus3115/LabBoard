@@ -2,7 +2,7 @@
 
 **Status:** Approved Research Baseline  
 **Scope:** Multi-machine dataset heterogeneity, scientific boundaries, metadata standards synthesis, and runtime stack selection for `labboard_fabric`.  
-**Related Docs:** [Data-Agnostic Fabric Architecture](../architecture/data-agnostic-fabric.md) · [AGENTS.md](../../AGENTS.md) · [README.md](../../README.md) · [IMPLEMENTATION_PLAN.md](../../IMPLEMENTATION_PLAN.md)
+**Related Docs:** [Data-Agnostic Fabric Architecture](../architecture/data-agnostic-fabric.md) · [Alternatives & Licensing Research](alternatives-and-licensing.md) · [AGENTS.md](../../AGENTS.md) · [README.md](../../README.md) · [IMPLEMENTATION_PLAN.md](../../IMPLEMENTATION_PLAN.md)
 
 ---
 
