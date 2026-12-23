@@ -4400,9 +4400,10 @@
         continue;
       }
       const row = item.row;
+      const conceptLabel = row.concept_name || row.original_name || row.column_name || "";
       const yTop = item.y;
       const yMid = yTop + rowH / 2;
-      sText(svg, 6, yMid + 4, truncateLabel(row.concept_name, compact ? 22 : 26), {
+      sText(svg, 6, yMid + 4, truncateLabel(conceptLabel, compact ? 22 : 26), {
         size: 10.5,
         bold: !row.is_exclusive,
         italic: row.is_exclusive,
@@ -4414,8 +4415,8 @@
         const g = svgEl("g");
         const pct = Math.round(numOr(cell.coverage_ratio) * 100);
         const tip = cell.present
-          ? `${row.concept_name} · ${d.name}: ${cell.source_column || "?"} (${cell.sqlite_type || "?"}${cell.unit ? `, ${cell.unit}` : ""}) ${pct}% non-NULL`
-          : `${row.concept_name} · ${d.name}: not present (0%)`;
+          ? `${conceptLabel} · ${d.name}: ${cell.source_column || "?"} (${cell.sqlite_type || "?"}${cell.unit ? `, ${cell.unit}` : ""}) ${pct}% non-NULL`
+          : `${conceptLabel} · ${d.name}: not present (0%)`;
         g.appendChild(svgEl("title", {}, tip));
         if (cell.present && pct > 0) {
           sRect(g, x0, yTop + 4, trackW, rowH - 8, { fill: "var(--surface)", stroke: "var(--border-subtle)", sw: 1 });
@@ -4479,7 +4480,7 @@
         "View schema coverage table",
         ["Concept / column", "Kind", ...dsets.map((d) => d.name), "Flags"],
         allRows.map((row) => [
-          row.concept_name,
+          row.concept_name || row.original_name || row.column_name || "",
           row.is_exclusive ? "machine-exclusive" : "aligned",
           ...dsets.map((d) => {
             const cell = (row.cells || {})[d.dataset_id];

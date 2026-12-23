@@ -366,6 +366,7 @@ def _schema_matrix(
         present_n = sum(1 for c in cells.values() if c["present"])
         rows.append(
             {
+                "concept_name": attr.original_name or attr.column_name,
                 "column_name": attr.column_name,
                 "original_name": attr.original_name,
                 "role": attr.role,
@@ -380,8 +381,16 @@ def _schema_matrix(
                 "cells": cells,
             }
         )
+    rows.sort(key=lambda r: 1 if r["is_exclusive"] else 0)
     return {
-        "datasets": [{"dataset_id": s["dataset_id"], "name": s["name"]} for s in sources],
+        "datasets": [
+            {
+                "dataset_id": s["dataset_id"],
+                "name": s["name"],
+                "row_count": s["row_count"],
+            }
+            for s in sources
+        ],
         "rows": rows,
     }
 

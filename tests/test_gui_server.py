@@ -458,6 +458,11 @@ def test_demo_study_upset_alignment_and_linkage_diagnostics_through_middleware()
         )
         align_diag = aligned["alignment_diagnostics"]
         assert {"sources", "schema_matrix", "per_measure_sources"} <= set(align_diag)
+        sm = align_diag["schema_matrix"]
+        assert all(d["row_count"] > 0 for d in sm["datasets"])
+        assert all(r.get("concept_name") for r in sm["rows"])
+        excl_flags = [bool(r["is_exclusive"]) for r in sm["rows"]]
+        assert excl_flags == sorted(excl_flags)
         assert "linkage_diagnostics" not in aligned
 
         # Linked view: null-vs-orphan key accounting, attrition checks, and cross-link flags.
