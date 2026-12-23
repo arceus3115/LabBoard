@@ -15,8 +15,9 @@ from collections.abc import Callable, Sequence
 from typing import Any
 
 import numpy as np
+import pytest
 
-from labboard_fabric import EntityLinkSpec, FabricWorkspace
+from labboard_fabric import EntityLinkSpec, FabricWorkspace, LinkIntegrityError
 
 # --------------------------------------------------------------------------- oracle helpers
 
@@ -521,3 +522,57 @@ def test_schema_matrix_asymmetric_three_dataset_coverage_and_flags() -> None:
     assert all(r["is_aligned"] for r in conflict_rows)
     assert all(r["resolved_unit"] is None for r in conflict_rows)
     assert not any(r["concept_name"] == "hippocampus_vol_ml" for r in overridden)
+
+
+def test_mn_cartesian_explosion_safety_cap_blocks_plan_and_creation() -> None:
+    # Two 600-row datasets sharing one constant key would produce 360,000 rows (> 250,000 cap).
+    rows_a = [["K", str(i)] for i in range(600)]
+    rows_b = [["K", str(i * 2)] for i in range(600)]
+    ws = FabricWorkspace()
+    ws.add_dataset_bytes(_csv_bytes(["grp", "val_a"], rows_a), source_name="wide_a.csv")
+    ws.add_dataset_bytes(_csv_bytes(["grp", "val_b"], rows_b), source_name="wide_b.csv")
+
+    plan = ws.plan_entity_link(
+        "wide_a",
+        "wide_b",
+        left_keys=["grp"],
+        right_keys=["grp"],
+        allow_many_to_many=True,
+    )
+    assert plan["diagnostics"]["cardinality"] == "M:N"
+    assert plan["diagnostics"]["result_rows"] == 360_000
+    assert plan["mn_cap_exceeded"] is True
+    assert plan["can_materialize"] is False
+    assert plan["max_mn_result_rows"] == 250_000
+
+    with pytest.raises(LinkIntegrityError, match="safety cap"):
+        ws.create_auto_linked_view(
+            "wide_a",
+            "wide_b",
+            left_keys=["grp"],
+            right_keys=["grp"],
+            allow_many_to_many=True,
+        )
+
+    # Smaller M:N joins under the 250,000-row cap continue to materialize cleanly when allowed.
+    small_a = [["K", str(i)] for i in range(10)]
+    small_b = [["K", str(i)] for i in range(10)]
+    ws.add_dataset_bytes(_csv_bytes(["grp", "val_a"], small_a), source_name="small_a.csv")
+    ws.add_dataset_bytes(_csv_bytes(["grp", "val_b"], small_b), source_name="small_b.csv")
+    small_plan = ws.plan_entity_link(
+        "small_a",
+        "small_b",
+        left_keys=["grp"],
+        right_keys=["grp"],
+        allow_many_to_many=True,
+    )
+    assert small_plan["mn_cap_exceeded"] is False
+    assert small_plan["can_materialize"] is True
+    desc = ws.create_auto_linked_view(
+        "small_a",
+        "small_b",
+        left_keys=["grp"],
+        right_keys=["grp"],
+        allow_many_to_many=True,
+    )
+    assert desc.row_count == 100

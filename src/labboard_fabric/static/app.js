@@ -151,6 +151,7 @@
     loadingStageLabel: document.getElementById("loading-stage-label"),
     loadingProgress: document.getElementById("loading-progress"),
     loadingPercent: document.getElementById("loading-percent"),
+    btnLoadingCancel: document.getElementById("btn-loading-cancel"),
     upsetCard: document.getElementById("upset-card"),
     upsetMeta: document.getElementById("upset-meta"),
     upsetSvgHost: document.getElementById("upset-svg-host"),
@@ -435,12 +436,25 @@
   }
 
   async function apiJson(url, options = {}) {
-    const resp = await fetch(url, options);
+    let resp;
+    try {
+      resp = await fetch(url, options);
+    } catch (fetchErr) {
+      if (fetchErr && fetchErr.name === "AbortError") {
+        const cancelled = new Error("OperationCancelled: request cancelled");
+        cancelled.isCancelled = true;
+        throw cancelled;
+      }
+      throw fetchErr;
+    }
     const data = await resp.json();
     if (!resp.ok) {
       const err = data && data.error ? data.error : { type: "HTTPError", message: resp.statusText };
       const wrapped = new Error(`${err.type}: ${err.message}`);
       wrapped.apiError = err;
+      if (err.type === "OperationCancelled") {
+        wrapped.isCancelled = true;
+      }
       throw wrapped;
     }
     return data;
@@ -576,6 +590,8 @@
   });
 
   // BLOCKING LOADING MODAL (native <dialog> via showModal(): top layer blocks the page, no manual focus trap)
+  let activeAbortController = null;
+
   function announce(message) {
     // The announcer lives outside the dialog; call it after the modal closes so the page is interactive again.
     el.srAnnouncer.textContent = "";
@@ -615,9 +631,41 @@
     }
   });
 
+  if (el.btnLoadingCancel) {
+    el.btnLoadingCancel.addEventListener("click", () => {
+      if (!state.isLoading) return;
+      el.btnLoadingCancel.disabled = true;
+      el.btnLoadingCancel.textContent = "Cancelling…";
+      setLoadingProgress(null, "Cancelling operation…");
+      if (activeAbortController) {
+        activeAbortController.abort();
+      }
+      fetch("/api/operations/cancel", { method: "POST", keepalive: true }).catch(() => {});
+    });
+  }
+
+  function abortActiveOperationOnUnload() {
+    if (!state.isLoading) return;
+    if (activeAbortController) {
+      activeAbortController.abort();
+    }
+    if (typeof navigator.sendBeacon === "function") {
+      navigator.sendBeacon("/api/operations/cancel", "{}");
+    }
+  }
+
+  window.addEventListener("pagehide", abortActiveOperationOnUnload);
+  window.addEventListener("beforeunload", abortActiveOperationOnUnload);
+
   async function runBlockingTask({ title, counter, stage }, task) {
     if (state.isLoading) return undefined;
     state.isLoading = true;
+    const abortCtl = new AbortController();
+    activeAbortController = abortCtl;
+    if (el.btnLoadingCancel) {
+      el.btnLoadingCancel.disabled = false;
+      el.btnLoadingCancel.textContent = "Cancel";
+    }
     el.loadingTitle.textContent = title;
     setLoadingProgress(0, stage || "Starting…", counter || "");
     if (!el.loadingModal.open) {
@@ -625,6 +673,7 @@
     }
     let creepTimer = null;
     const ctl = {
+      signal: abortCtl.signal,
       set: setLoadingProgress,
       stopCreep() {
         if (creepTimer !== null) {
@@ -647,7 +696,14 @@
       return await task(ctl);
     } finally {
       ctl.stopCreep();
+      if (activeAbortController === abortCtl) {
+        activeAbortController = null;
+      }
       state.isLoading = false;
+      if (el.btnLoadingCancel) {
+        el.btnLoadingCancel.disabled = false;
+        el.btnLoadingCancel.textContent = "Cancel";
+      }
       if (el.loadingModal.open) {
         el.loadingModal.close();
       }
@@ -702,14 +758,29 @@
     return units;
   }
 
-  function postUploadUnit(unit, includeSuggestions, onProgress) {
+  function postUploadUnit(unit, includeSuggestions, onProgress, signal = null) {
     return new Promise((resolve, reject) => {
+      if (signal && signal.aborted) {
+        const cancelled = new Error("OperationCancelled: upload cancelled");
+        cancelled.isCancelled = true;
+        reject(cancelled);
+        return;
+      }
       const formData = new FormData();
       for (const file of unit.files) {
         formData.append("files", file, file.name);
       }
       formData.append("all_sheets", "true");
       const xhr = new XMLHttpRequest();
+      const onAbort = () => {
+        xhr.abort();
+      };
+      const cleanupSignal = () => {
+        if (signal) signal.removeEventListener("abort", onAbort);
+      };
+      if (signal) {
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
       xhr.open(
         "POST",
         `/api/datasets/upload?include_suggestions=${includeSuggestions ? "true" : "false"}`
@@ -722,6 +793,7 @@
       });
       xhr.upload.addEventListener("load", () => onProgress(1, true));
       xhr.addEventListener("load", () => {
+        cleanupSignal();
         let data = null;
         try {
           data = JSON.parse(xhr.responseText);
@@ -738,10 +810,21 @@
             : { type: "HTTPError", message: xhr.statusText || `HTTP ${xhr.status}` };
         const wrapped = new Error(`${apiErr.type}: ${apiErr.message}`);
         wrapped.apiError = apiErr;
+        if (apiErr.type === "OperationCancelled") {
+          wrapped.isCancelled = true;
+        }
         reject(wrapped);
       });
-      xhr.addEventListener("error", () => reject(new Error("NetworkError: upload request failed")));
-      xhr.addEventListener("abort", () => reject(new Error("NetworkError: upload aborted")));
+      xhr.addEventListener("error", () => {
+        cleanupSignal();
+        reject(new Error("NetworkError: upload request failed"));
+      });
+      xhr.addEventListener("abort", () => {
+        cleanupSignal();
+        const cancelled = new Error("OperationCancelled: upload cancelled");
+        cancelled.isCancelled = true;
+        reject(cancelled);
+      });
       xhr.send(formData);
     });
   }
@@ -785,22 +868,30 @@
             const counter = `File ${firstNo === lastNo ? firstNo : `${firstNo}–${lastNo}`} of ${fileList.length} · ${unit.label}`;
             ctl.set((55 * doneBytes) / totalBytes, `Uploading ${unit.label}`, counter);
             try {
-              const data = await postUploadUnit(unit, isFinal, (frac, uploaded) => {
-                const pct = Math.min(55, (55 * (doneBytes + unit.bytes * frac)) / totalBytes);
-                if (uploaded && isFinal) {
-                  ctl.creep(pct, 78, `Cataloging ${unit.label} and matching columns…`);
-                } else if (uploaded) {
-                  ctl.set(pct, `Cataloging ${unit.label}…`);
-                } else {
-                  ctl.set(pct, `Uploading ${unit.label}`);
-                }
-              });
+              const data = await postUploadUnit(
+                unit,
+                isFinal,
+                (frac, uploaded) => {
+                  const pct = Math.min(55, (55 * (doneBytes + unit.bytes * frac)) / totalBytes);
+                  if (uploaded && isFinal) {
+                    ctl.creep(pct, 78, `Cataloging ${unit.label} and matching columns…`);
+                  } else if (uploaded) {
+                    ctl.set(pct, `Cataloging ${unit.label}…`);
+                  } else {
+                    ctl.set(pct, `Uploading ${unit.label}`);
+                  }
+                },
+                ctl.signal
+              );
               ingested.push(...(data.ingested || []));
               metrics.push(...(data.metrics || []));
               sidecars.push(...(data.paired_sidecars || []));
               if (isFinal) finalWorkspace = data.workspace;
             } catch (err) {
               ctl.stopCreep();
+              if (err && err.isCancelled) {
+                throw err;
+              }
               failures.push(err);
               logError(`${unit.label}: ${err.message}`);
             }
@@ -814,7 +905,7 @@
           }
           if (!finalWorkspace) {
             ctl.creep(78, 80, "Refreshing workspace catalog…");
-            finalWorkspace = await apiJson("/api/workspace");
+            finalWorkspace = await apiJson("/api/workspace", { signal: ctl.signal });
             ctl.stopCreep();
           }
 
@@ -830,7 +921,7 @@
 
           ctl.set(80, "Rendering visibility graphs…", `${ingested.length} dataset(s) cataloged`);
           ctl.creep(80, 98);
-          await applyWorkspaceUpdate(finalWorkspace, ingested[0].dataset_id);
+          await applyWorkspaceUpdate(finalWorkspace, ingested[0].dataset_id, ctl.signal);
           ctl.stopCreep();
           ctl.set(100, "Done");
           el.selectedFilesList.textContent = selectionLabel;
@@ -841,10 +932,16 @@
         }
       );
     } catch (err) {
-      const cleanMsg = err && err.apiError ? err.apiError.message : err.message;
-      el.selectedFilesList.textContent = `Upload error: ${cleanMsg}`;
-      logError(err.message);
-      completion = `Upload failed: ${cleanMsg}`;
+      if (err && err.isCancelled) {
+        el.selectedFilesList.textContent = "Upload cancelled";
+        logWarn("Upload cancelled by user.");
+        completion = "Upload cancelled.";
+      } else {
+        const cleanMsg = err && err.apiError ? err.apiError.message : err.message;
+        el.selectedFilesList.textContent = `Upload error: ${cleanMsg}`;
+        logError(err.message);
+        completion = `Upload failed: ${cleanMsg}`;
+      }
     } finally {
       state.queuedFiles = [];
       el.fileInput.value = "";
@@ -872,7 +969,7 @@
         },
         async (ctl) => {
           ctl.creep(0, 55);
-          const data = await apiJson("/api/datasets/demo", { method: "POST" });
+          const data = await apiJson("/api/datasets/demo", { method: "POST", signal: ctl.signal });
           ctl.stopCreep();
           const totalMs = data.metrics.reduce((acc, m) => acc + m.total_ms, 0);
           logOk(
@@ -880,15 +977,20 @@
           );
           ctl.set(80, "Rendering visibility graphs…", `${data.ingested.length} dataset(s) cataloged`);
           ctl.creep(80, 98);
-          await applyWorkspaceUpdate(data.workspace, data.ingested[0].dataset_id);
+          await applyWorkspaceUpdate(data.workspace, data.ingested[0].dataset_id, ctl.signal);
           ctl.stopCreep();
           ctl.set(100, "Done");
           completion = `Loaded demo study with ${data.ingested.length} datasets.`;
         }
       );
     } catch (err) {
-      logError(err.message);
-      completion = `Demo study failed: ${err.message}`;
+      if (err && err.isCancelled) {
+        logWarn("Demo study load cancelled by user.");
+        completion = "Demo study load cancelled.";
+      } else {
+        logError(err.message);
+        completion = `Demo study failed: ${err.message}`;
+      }
     } finally {
       el.btnLoadDemo.disabled = false;
     }
@@ -933,6 +1035,7 @@
   function renderTargetRail() {
     clearNode(el.targetRail);
     const ws = state.workspace;
+    if (!ws) return;
     const targets = [
       ...(ws.datasets || []).map((d) => ({
         id: d.dataset_id,
@@ -970,7 +1073,7 @@
     }
   }
 
-  async function applyWorkspaceUpdate(workspace, preferredTargetId) {
+  async function applyWorkspaceUpdate(workspace, preferredTargetId, signal = null) {
     state.workspace = workspace;
     renderTelemetry();
     renderOrganizeBuilders();
@@ -998,7 +1101,7 @@
     renderTargetRail();
 
     if (nextTarget) {
-      await selectTarget(nextTarget);
+      await selectTarget(nextTarget, signal);
     } else {
       el.graphsEmpty.hidden = false;
       el.graphsWorkspace.hidden = true;
@@ -1009,13 +1112,15 @@
     }
   }
 
-  async function selectTarget(targetId) {
+  async function selectTarget(targetId, signal = null) {
     state.activeTargetId = targetId;
     state.rowsOffset = 0;
     renderTargetRail();
     try {
+      const fetchOpts = signal ? { signal } : {};
       const vis = await apiJson(
-        `/api/targets/${encodeURIComponent(targetId)}/visibility?limit=1500`
+        `/api/targets/${encodeURIComponent(targetId)}/visibility?limit=1500`,
+        fetchOpts
       );
       normalizeVisibilityPayload(vis);
       state.crossLinkOnly = false;
@@ -1032,6 +1137,13 @@
         loadRawRows();
       }
     } catch (err) {
+      if (err && err.isCancelled) {
+        throw err;
+      }
+      if (!state.visibility) {
+        el.graphsEmpty.hidden = false;
+        el.graphsWorkspace.hidden = true;
+      }
       logError(err.message);
     }
   }
@@ -3512,6 +3624,7 @@
     if (!leftId || !rightId || leftId === rightId) {
       state.linkPlan = null;
       clearNode(el.linkPlanPreview);
+      el.btnLinkSubmit.disabled = false;
       el.linkPlanSummary.textContent = "Choose two different datasets or views to auto-detect join keys.";
       return;
     }
@@ -3538,6 +3651,7 @@
       const diag = plan.diagnostics;
       renderLinkPlanPreview(spec && diag ? plan : null);
       if (!spec || !diag) {
+        el.btnLinkSubmit.disabled = false;
         el.linkPlanSummary.textContent = "No matching join key auto-detected. Open options below to select keys manually.";
         return;
       }
@@ -3545,19 +3659,36 @@
       const lk = spec.left_keys.length > 1 ? `(${spec.left_keys.join(", ")})` : spec.left_keys[0];
       const rk = spec.right_keys.length > 1 ? `(${spec.right_keys.join(", ")})` : spec.right_keys[0];
       const pct = Math.round(diag.left_coverage_ratio * 100);
-      el.linkPlanSummary.textContent =
-        plan.summary ||
-        `${lk} ↔ ${rk} · ${diag.cardinality} · ${pct}% matched (${diag.left_matched_rows}/${diag.left_rows} rows)`;
+      const maxMnRows = plan.max_mn_result_rows || 250000;
+      const capExceeded =
+        Boolean(plan.mn_cap_exceeded) ||
+        (diag.cardinality === "M:N" && diag.result_rows > maxMnRows);
 
-      if (diag.fan_out_detected || diag.cardinality === "M:N") {
-        el.linkMnWrap.hidden = false;
-        el.linkMnLabel.textContent = `Allow ${diag.cardinality} row fan-out (${diag.left_rows} → ${diag.result_rows} rows)`;
+      if (capExceeded) {
+        el.linkMnWrap.hidden = true;
+        el.linkAllowMn.checked = false;
+        el.btnLinkSubmit.disabled = true;
+        el.linkPlanSummary.textContent = `${lk} ↔ ${rk} · M:N Cartesian fan-out (${diag.left_rows.toLocaleString()} → ${diag.result_rows.toLocaleString()} rows) exceeds the ${maxMnRows.toLocaleString()}-row safety cap. Override join keys below with a specific entity key.`;
         logWarn(
-          `Link preview ${leftId} ↔ ${rightId} detected ${diag.cardinality} fan-out (${diag.left_rows} → ${diag.result_rows} rows).`,
-          `link-mn:${leftId}:${rightId}:${lk}:${rk}`
+          `Link preview ${leftId} ↔ ${rightId} blocked by M:N safety cap (${diag.left_rows} → ${diag.result_rows} rows > ${maxMnRows}).`,
+          `link-cap:${leftId}:${rightId}:${lk}:${rk}`
         );
       } else {
-        el.linkAllowMn.checked = false;
+        el.btnLinkSubmit.disabled = false;
+        el.linkPlanSummary.textContent =
+          plan.summary ||
+          `${lk} ↔ ${rk} · ${diag.cardinality} · ${pct}% matched (${diag.left_matched_rows}/${diag.left_rows} rows)`;
+
+        if (diag.fan_out_detected || diag.cardinality === "M:N") {
+          el.linkMnWrap.hidden = false;
+          el.linkMnLabel.textContent = `Allow ${diag.cardinality} row fan-out (${diag.left_rows.toLocaleString()} → ${diag.result_rows.toLocaleString()} rows)`;
+          logWarn(
+            `Link preview ${leftId} ↔ ${rightId} detected ${diag.cardinality} fan-out (${diag.left_rows} → ${diag.result_rows} rows).`,
+            `link-mn:${leftId}:${rightId}:${lk}:${rk}`
+          );
+        } else {
+          el.linkAllowMn.checked = false;
+        }
       }
 
       for (const w of diag.warnings || []) {
@@ -3566,6 +3697,7 @@
     } catch (err) {
       state.linkPlan = null;
       clearNode(el.linkPlanPreview);
+      el.btnLinkSubmit.disabled = false;
       el.linkPlanSummary.textContent = `No automatic join key detected (${err.message}).`;
     }
   }
@@ -3704,6 +3836,7 @@
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify(payload),
+            signal: ctl.signal,
           });
           ctl.stopCreep();
           logOk(
@@ -3713,7 +3846,7 @@
           el.alignTitle.value = "";
           ctl.set(80, "Rendering visibility graphs…", `${data.descriptor.row_count} rows materialized`);
           ctl.creep(80, 98);
-          await applyWorkspaceUpdate(data.workspace, data.descriptor.target_id);
+          await applyWorkspaceUpdate(data.workspace, data.descriptor.target_id, ctl.signal);
           ctl.stopCreep();
           ctl.set(100, "Done");
         }
@@ -3721,7 +3854,11 @@
       selectTab(el.tabs[0]);
       if (createdTitle) announce(`Created combined view ${createdTitle}.`);
     } catch (err) {
-      logError(err.message);
+      if (err && err.isCancelled) {
+        logWarn("Combined view creation cancelled by user.");
+      } else {
+        logError(err.message);
+      }
     } finally {
       el.btnAlignSubmit.disabled = false;
     }
@@ -3766,6 +3903,7 @@
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify(payload),
+            signal: ctl.signal,
           });
           ctl.stopCreep();
           logOk(`Created linked view '${data.descriptor.title}' (${data.descriptor.row_count} rows).`);
@@ -3773,7 +3911,7 @@
           el.linkTitle.value = "";
           ctl.set(80, "Rendering visibility graphs…", `${data.descriptor.row_count} rows materialized`);
           ctl.creep(80, 98);
-          await applyWorkspaceUpdate(data.workspace, data.descriptor.target_id);
+          await applyWorkspaceUpdate(data.workspace, data.descriptor.target_id, ctl.signal);
           ctl.stopCreep();
           ctl.set(100, "Done");
         }
@@ -3781,9 +3919,14 @@
       selectTab(el.tabs[0]);
       if (createdTitle) announce(`Created linked view ${createdTitle}.`);
     } catch (err) {
-      logError(err.message);
+      if (err && err.isCancelled) {
+        logWarn("Linked view creation cancelled by user.");
+      } else {
+        logError(err.message);
+      }
     } finally {
-      el.btnLinkSubmit.disabled = false;
+      const capExceeded = Boolean(state.linkPlan && state.linkPlan.mn_cap_exceeded);
+      el.btnLinkSubmit.disabled = capExceeded;
     }
   });
 
@@ -4574,10 +4717,10 @@
     const barH = 22;
     const leftY = 34;
     const rightY = compact ? 84 : 98;
-    const gaugeY = rightY + 62;
+    const gaugeY = rightY + (compact ? 60 : 76);
     const bucketsPresent = !compact && d.buckets && Object.keys(d.buckets).length > 0;
     const breakdownPresent = !compact && d.breakdown && Object.keys(d.breakdown).length > 0;
-    const H = compact ? gaugeY + 44 : gaugeY + 130 + (breakdownPresent ? 84 : 0);
+    const H = compact ? gaugeY + 72 : gaugeY + (breakdownPresent ? 176 : 90);
 
     const svg = makeChartSvg(
       W,
@@ -4676,34 +4819,46 @@
       rightY + barH + 16
     );
 
-    // Cardinality & row-multiplier gauge.
-    const blocked = d.cardinality === "M:N" && !(el.linkAllowMn && el.linkAllowMn.checked);
+    // Cardinality & row-multiplier gauge (stacked cleanly in left column so long tags never overlap the track).
+    const capExceeded = Boolean(opts.mnCapExceeded);
+    const blocked = !compact && d.cardinality === "M:N" && !(el.linkAllowMn && el.linkAllowMn.checked);
     const fan = d.cardinality === "1:N" || d.multiplier > 1.0005;
     let tone = "var(--accent-blue)";
     let tag = `[${d.cardinality}]`;
     if (d.cardinality === "M:N") {
       tone = "var(--accent-red)";
-      tag = blocked ? "[M:N BLOCKED]" : "[M:N ALLOWED]";
+      tag = capExceeded ? "[M:N CAP EXCEEDED]" : blocked ? "[M:N BLOCKED]" : "[M:N ALLOWED]";
     } else if (fan) {
       tone = "var(--accent-yellow)";
       tag = `[${d.cardinality === "N:1" ? "N:1" : "1:N"} FAN-OUT]`;
     }
-    sText(svg, 6, gaugeY + 6, "ROW MULTIPLIER", { size: 10.5, bold: true });
-    sText(svg, 6, gaugeY + 24, `${d.multiplier.toFixed(2)}x ${tag}`, { size: 13, bold: true, fill: tone });
-    sText(svg, 6, gaugeY + 38, `${d.leftRows} → ${d.resultRows} rows`, {
-      size: 9.5,
-      fill: "var(--ink-muted)",
-    });
-    const gaugeX = barX;
-    const gaugeW = compact ? 300 : 230;
+    const gaugeX = 6;
+    const gaugeW = compact ? W - 22 : 396;
     const maxScale = Math.max(2, Math.ceil(d.multiplier * 1.15));
-    sRect(svg, gaugeX, gaugeY + 10, gaugeW, 12, { fill: "var(--surface)", stroke: "var(--ink)", sw: 1.5 });
+    const multStr = d.multiplier >= 1000 ? `${d.multiplier.toFixed(1)}x` : `${d.multiplier.toFixed(2)}x`;
+    sText(svg, gaugeX, gaugeY, "ROW MULTIPLIER", { size: 10.5, bold: true });
+    sText(
+      svg,
+      gaugeX + gaugeW,
+      gaugeY,
+      `${d.leftRows.toLocaleString()} → ${d.resultRows.toLocaleString()} rows`,
+      { anchor: "end", size: 9.5, fill: "var(--ink-muted)" }
+    );
+    sText(svg, gaugeX, gaugeY + 21, multStr, { size: 13, bold: true, fill: tone });
+    const pillX = gaugeX + Math.ceil(multStr.length * 8.6) + 8;
+    sPill(svg, pillX, gaugeY + 20, tag, tone, { size: 9.5 });
+
+    sRect(svg, gaugeX, gaugeY + 32, gaugeW, 12, { fill: "var(--surface)", stroke: "var(--ink)", sw: 1.5 });
     const fillW = Math.min(gaugeW, (d.multiplier / maxScale) * gaugeW);
-    sRect(svg, gaugeX, gaugeY + 10, fillW, 12, { fill: tone, stroke: tone });
+    sRect(svg, gaugeX, gaugeY + 32, fillW, 12, { fill: tone, stroke: tone });
     const oneX = gaugeX + (1 / maxScale) * gaugeW;
-    sLine(svg, oneX, gaugeY + 5, oneX, gaugeY + 27, { stroke: "var(--ink)", sw: 2, dash: "3 2" });
-    sText(svg, oneX, gaugeY + 38, "1.00x", { anchor: "middle", size: 9, fill: "var(--ink)" });
-    sText(svg, gaugeX + gaugeW, gaugeY + 38, `${maxScale}x`, { anchor: "end", size: 9, fill: "var(--ink-muted)" });
+    sLine(svg, oneX, gaugeY + 28, oneX, gaugeY + 48, { stroke: "var(--ink)", sw: 2, dash: "3 2" });
+    const oneLabelX = Math.max(gaugeX + 18, Math.min(gaugeX + gaugeW - 52, oneX));
+    if (oneLabelX - gaugeX >= 36) {
+      sText(svg, gaugeX, gaugeY + 60, "0x", { anchor: "start", size: 9, fill: "var(--ink-muted)" });
+    }
+    sText(svg, oneLabelX, gaugeY + 60, "1.00x", { anchor: "middle", size: 9, fill: "var(--ink)" });
+    sText(svg, gaugeX + gaugeW, gaugeY + 60, `${maxScale}x`, { anchor: "end", size: 9, fill: "var(--ink-muted)" });
 
     if (bucketsPresent) {
       const defs = [
@@ -4713,16 +4868,16 @@
         ["3_5", "3-5x", "yellow"],
         ["6_plus", "6+x", "yellow"],
       ];
-      const bx0 = 450;
+      const bx0 = 446;
       const bw = 40;
-      const chartH = 48;
+      const chartH = 42;
       const maxB = Math.max(1, ...defs.map(([k]) => numOr(d.buckets[k])));
-      sText(svg, bx0 - 6, gaugeY - 8, "LEFT ROWS BY MATCH COUNT", { size: 9.5, bold: true });
+      sText(svg, bx0, gaugeY, "LEFT ROWS BY MATCH COUNT", { size: 9.5, bold: true });
       defs.forEach(([key, label, tone2], i) => {
         const val = numOr(d.buckets[key]);
         const h = (val / maxB) * chartH;
         const x = bx0 + i * (bw + 10);
-        const base = gaugeY + 14 + chartH;
+        const base = gaugeY + 22 + chartH;
         const color = tone2 === "blue" ? "var(--accent-blue)" : "var(--accent-yellow)";
         sRect(svg, x, base - h, bw, h, {
           fill: tone2 === "none" ? "var(--surface)" : tone2 === "blue" ? color : "var(--accent-yellow-fill)",
@@ -4736,7 +4891,7 @@
     }
 
     if (breakdownPresent) {
-      const by = gaugeY + 92;
+      const by = gaugeY + 98;
       sText(svg, 6, by, "KEY MATCH MODE (matched left rows)", { size: 10.5, bold: true });
       const modes = [
         ["exact", "Exact", "circle-solid"],
@@ -4775,9 +4930,13 @@
   function renderLinkPlanPreview(plan) {
     clearNode(el.linkPlanPreview);
     if (!plan || !plan.diagnostics) return;
+    const maxMnRows = plan.max_mn_result_rows || 250000;
+    const mnCapExceeded =
+      Boolean(plan.mn_cap_exceeded) ||
+      (plan.diagnostics.cardinality === "M:N" && plan.diagnostics.result_rows > maxMnRows);
     const host = document.createElement("div");
     host.className = "svg-host";
-    renderLinkAccountingSvg(host, plan.diagnostics, { compact: false });
+    renderLinkAccountingSvg(host, plan.diagnostics, { compact: false, mnCapExceeded });
     el.linkPlanPreview.appendChild(host);
   }
 
@@ -5390,10 +5549,45 @@
   async function boot() {
     renderLogsDrawer();
     try {
-      const workspace = await apiJson("/api/workspace");
-      await applyWorkspaceUpdate(workspace, null);
+      await runBlockingTask(
+        {
+          title: "Loading workspace",
+          counter: "Local SQLite catalog",
+          stage: "Syncing datasets and views…",
+        },
+        async (ctl) => {
+          ctl.creep(0, 75);
+          const workspace = await apiJson("/api/workspace", { signal: ctl.signal });
+          ctl.stopCreep();
+          ctl.set(
+            80,
+            "Rendering visibility graphs…",
+            `${(workspace.datasets || []).length} dataset(s)`
+          );
+          ctl.creep(80, 98);
+          await applyWorkspaceUpdate(workspace, null, ctl.signal);
+          ctl.stopCreep();
+          ctl.set(100, "Done");
+        }
+      );
     } catch (err) {
-      logError(`Unable to connect to local LabBoard middleware: ${err.message}`);
+      if (err && err.isCancelled) {
+        logWarn("Workspace load cancelled. Click Reset Session or reload to reconnect.");
+      } else {
+        logError(`Unable to connect to local LabBoard middleware: ${err.message}`);
+      }
+      if (!state.workspace) {
+        await applyWorkspaceUpdate(
+          {
+            datasets: [],
+            views: [],
+            alignment_suggestions: [],
+            link_suggestions: [],
+            ingestion_metrics: [],
+          },
+          null
+        );
+      }
     }
   }
 

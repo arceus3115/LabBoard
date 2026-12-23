@@ -1259,8 +1259,15 @@ dialog#loading-modal[open] {
   font-weight: 700;
 }
 
+.loading-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  margin-block-start: 0.25rem;
+}
+
 .loading-percent {
-  align-self: flex-end;
   font-family: var(--font-mono);
   font-size: 0.9rem;
   font-weight: 700;

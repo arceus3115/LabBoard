@@ -20,6 +20,7 @@ from labboard_fabric.models import (
     SourceFormat,
 )
 from labboard_fabric.organize import (
+    MAX_MN_MATERIALIZED_ROWS,
     auto_align_datasets,
     compute_entity_overlap_upset,
     create_aligned_view,
@@ -288,6 +289,7 @@ class FabricWorkspace:
         replace_existing: bool = False,
         canonicalize_keys: bool | None = None,
         right_prefix: str | None = None,
+        max_mn_result_rows: int | None = MAX_MN_MATERIALIZED_ROWS,
     ) -> OrganizedViewDescriptor:
         """Plan and materialize an auto-preconditioned entity-linked view."""
         return create_auto_linked_view(
@@ -303,15 +305,25 @@ class FabricWorkspace:
             replace_existing=replace_existing,
             canonicalize_keys=canonicalize_keys,
             right_prefix=right_prefix,
+            max_mn_result_rows=max_mn_result_rows,
         )
 
     def preview_entity_link(self, spec: EntityLinkSpec) -> LinkDiagnostics:
         """Preview join cardinality, coverage, unmatched keys, and fan-out risk."""
         return preview_entity_link(self._catalog, spec)
 
-    def create_linked_view(self, spec: EntityLinkSpec) -> OrganizedViewDescriptor:
+    def create_linked_view(
+        self,
+        spec: EntityLinkSpec,
+        *,
+        max_mn_result_rows: int | None = MAX_MN_MATERIALIZED_ROWS,
+    ) -> OrganizedViewDescriptor:
         """Create and register a non-destructive entity-linked view."""
-        return create_linked_view(self._catalog, spec)
+        return create_linked_view(
+            self._catalog,
+            spec,
+            max_mn_result_rows=max_mn_result_rows,
+        )
 
     def compute_entity_overlap_upset(
         self,
