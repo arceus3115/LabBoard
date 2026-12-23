@@ -1,15 +1,19 @@
-"""Data-agnostic ingestion for CSV, TSV, XLSX, JSON/JSONL, and BIDS-style JSON sidecars."""
+"""Data-agnostic ingestion for CSV, TSV, XLSX/XLSM, JSON/JSONL, gzip, and BIDS-style sidecars."""
 
 from __future__ import annotations
 
 import csv
 import datetime as dt
+import gzip
 import hashlib
 import io
 import json
 import math
 import re
-from dataclasses import dataclass
+import time
+import zlib
+from collections.abc import Iterator, Mapping
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
@@ -19,6 +23,11 @@ from labboard_fabric.exceptions import IngestionError
 from labboard_fabric.models import LogicalType, SourceFormat, UnitHint
 
 SQLiteType = Literal["INTEGER", "REAL", "TEXT"]
+
+MAX_DECOMPRESSED_BYTES = 128 * 1024 * 1024  # 128 MiB decompression guard
+_GZIP_DECOMPRESS_CHUNK = 64 * 1024
+_SQLITE_INT_MIN = -(1 << 63)
+_SQLITE_INT_MAX = (1 << 63) - 1
 
 _NULL_SENTINELS = frozenset({"", "na", "n/a", "null", "nan", "none"})
 _BOOL_STRINGS = frozenset({"true", "false", "yes", "no"})
@@ -33,6 +42,8 @@ _HEADER_UNIT_RE = re.compile(
 )
 _NON_IDENT_RE = re.compile(r"[^A-Za-z0-9_]+")
 _WRAPPER_LIST_KEYS = ("data", "records", "rows", "items", "results", "entries")
+_VALID_FORMATS = frozenset({"csv", "tsv", "xlsx", "json"})
+_DELIMITED_CANDIDATES = (",", ";", "\t", "|")
 
 _UNIT_ALIASES: dict[str, str] = {
     "ms": "ms",
@@ -128,7 +139,7 @@ class ParsedColumn:
 
 @dataclass(frozen=True)
 class ParsedDataset:
-    """In-memory representation of an ingested source table ready for catalog registration."""
+    """In-memory columnar representation of an ingested source table for catalog registration."""
 
     name: str
     source_path: str
@@ -137,7 +148,41 @@ class ParsedDataset:
     sha256: str
     sidecar_metadata: dict[str, Any]
     columns: tuple[ParsedColumn, ...]
-    rows: tuple[dict[str, int | float | str | None], ...]
+    column_values: tuple[tuple[int | float | str | None, ...], ...] = ()
+    _rows_cache: tuple[dict[str, int | float | str | None], ...] | None = field(
+        default=None, repr=False, compare=False
+    )
+
+    @property
+    def row_count(self) -> int:
+        """Return total ingested observation rows without allocating row dicts."""
+        if self.column_values:
+            return len(self.column_values[0])
+        if self._rows_cache is not None:
+            return len(self._rows_cache)
+        return 0
+
+    @property
+    def rows(self) -> tuple[dict[str, int | float | str | None], ...]:
+        """Materialize row dictionaries lazily on first access for backwards compatibility."""
+        if self._rows_cache is None:
+            col_names = tuple(col.column_name for col in self.columns)
+            if not col_names or self.row_count == 0:
+                materialized: tuple[dict[str, int | float | str | None], ...] = ()
+            else:
+                materialized = tuple(
+                    dict(zip(col_names, values, strict=True))
+                    for values in zip(*self.column_values, strict=True)
+                )
+            object.__setattr__(self, "_rows_cache", materialized)
+        return self._rows_cache
+
+    def iter_sqlite_rows(self, dataset_id: str) -> Iterator[tuple[Any, ...]]:
+        """Yield parameterized SQLite INSERT tuples directly from columnar buffers."""
+        if not self.columns or self.row_count == 0:
+            return
+        for row_idx, values in enumerate(zip(*self.column_values, strict=True), start=1):
+            yield (dataset_id, row_idx, *values)
 
 
 def normalize_unit(raw_unit: str) -> str:
@@ -186,175 +231,353 @@ def sanitize_column_name(raw_name: str, index: int, used_lower: set[str]) -> str
     return unique
 
 
-def _detect_format(path: Path, format_override: SourceFormat | None) -> SourceFormat:
-    if format_override is not None:
-        if format_override not in ("csv", "tsv", "xlsx", "json"):
-            raise IngestionError(f"Unsupported format override: {format_override!r}")
-        return format_override
+def _detect_format_from_suffix(path: Path) -> SourceFormat:
     suffix = path.suffix.lower()
     if suffix == ".csv":
         return "csv"
     if suffix in (".tsv", ".tab"):
         return "tsv"
-    if suffix == ".xlsx":
+    if suffix in (".xlsx", ".xlsm"):
         return "xlsx"
     if suffix in (".json", ".jsonl", ".ndjson"):
         return "json"
     raise IngestionError(f"Unsupported file extension: {suffix or '<none>'}")
 
 
-def _is_null_token(value: Any) -> bool:
-    if value is None:
-        return True
-    if isinstance(value, float) and math.isnan(value):
-        return True
-    if isinstance(value, str) and value.strip().lower() in _NULL_SENTINELS:
-        return True
-    return False
-
-
-def _is_finite_float_str(token: str) -> bool:
+def _decompress_gzip_bounded(
+    raw_bytes: bytes,
+    label: str,
+    max_decompressed_bytes: int,
+) -> bytes:
+    out = bytearray()
     try:
-        parsed = float(token)
-    except ValueError:
-        return False
-    return math.isfinite(parsed)
+        with gzip.GzipFile(fileobj=io.BytesIO(raw_bytes), mode="rb") as gz:
+            while True:
+                chunk = gz.read(_GZIP_DECOMPRESS_CHUNK)
+                if not chunk:
+                    break
+                out.extend(chunk)
+                if len(out) > max_decompressed_bytes:
+                    raise IngestionError(
+                        f"Decompressed payload for '{label}' exceeds limit of "
+                        f"{max_decompressed_bytes} bytes."
+                    )
+    except IngestionError:
+        raise
+    except (OSError, EOFError, zlib.error) as exc:
+        raise IngestionError(f"Corrupt gzip archive '{label}': {exc}") from exc
+    return bytes(out)
+
+
+def _resolve_format_and_payload(
+    raw_bytes: bytes,
+    source_path: Path,
+    format_override: SourceFormat | None,
+    *,
+    max_decompressed_bytes: int = MAX_DECOMPRESSED_BYTES,
+) -> tuple[SourceFormat, bytes, Path, bool]:
+    if format_override is not None and format_override not in _VALID_FORMATS:
+        raise IngestionError(f"Unsupported format override: {format_override!r}")
+
+    if source_path.suffix.lower() == ".gz":
+        inner_path = Path(source_path.stem)
+        if format_override is not None:
+            source_format: SourceFormat = format_override
+        else:
+            inner_suffix = inner_path.suffix.lower()
+            if inner_suffix not in (".csv", ".tsv", ".tab", ".json", ".jsonl", ".ndjson"):
+                raise IngestionError(f"Unsupported gzipped file extension: '{source_path.name}'")
+            source_format = _detect_format_from_suffix(inner_path)
+        payload = _decompress_gzip_bounded(raw_bytes, str(source_path), max_decompressed_bytes)
+        return source_format, payload, inner_path, True
+
+    if format_override is not None:
+        return format_override, raw_bytes, source_path, False
+    return _detect_format_from_suffix(source_path), raw_bytes, source_path, False
+
+
+def _decode_delimited_bytes(raw_bytes: bytes, label: str) -> tuple[str, str | None]:
+    if raw_bytes.startswith((b"\xff\xfe", b"\xfe\xff")):
+        try:
+            text = raw_bytes.decode("utf-16")
+        except UnicodeDecodeError as exc:
+            raise IngestionError(f"Failed to decode '{label}' as UTF-16: {exc}") from exc
+        if "\x00" in text:
+            raise IngestionError(f"Corrupt delimited file '{label}': contains NUL bytes.")
+        return text, "utf-16"
+
+    if b"\x00" in raw_bytes:
+        raise IngestionError(f"Corrupt delimited file '{label}': contains NUL bytes.")
+
+    try:
+        return raw_bytes.decode("utf-8-sig"), None
+    except UnicodeDecodeError as utf8_exc:
+        try:
+            text = raw_bytes.decode("cp1252")
+        except UnicodeDecodeError as exc:
+            raise IngestionError(
+                f"Failed to decode '{label}' as UTF-8 or Windows-1252: {exc}"
+            ) from exc
+        if any(ord(ch) < 32 and ch not in ("\t", "\n", "\r") for ch in text):
+            raise IngestionError(
+                f"Failed to decode '{label}' as UTF-8: contains binary control bytes."
+            ) from utf8_exc
+        return text, "cp1252"
+
+
+def _decode_json_bytes(raw_bytes: bytes, label: str) -> tuple[str, str | None]:
+    if raw_bytes.startswith((b"\xff\xfe", b"\xfe\xff")):
+        try:
+            text = raw_bytes.decode("utf-16")
+        except UnicodeDecodeError as exc:
+            raise IngestionError(f"Failed to decode JSON file '{label}' as UTF-16: {exc}") from exc
+        if "\x00" in text:
+            raise IngestionError(f"Corrupt JSON file '{label}': contains NUL bytes.")
+        return text, "utf-16"
+    try:
+        return raw_bytes.decode("utf-8-sig"), None
+    except UnicodeDecodeError as exc:
+        raise IngestionError(f"Failed to decode JSON file '{label}' as UTF-8: {exc}") from exc
 
 
 def _parse_temporal_value(value: Any) -> str | None:
-    if isinstance(value, dt.datetime):
-        return value.isoformat()
-    if isinstance(value, dt.date):
+    if isinstance(value, (dt.datetime, dt.date, dt.time)):
         return value.isoformat()
     if not isinstance(value, str):
         return None
-    token = value.strip()
-    if _ISO_DATE_RE.match(token):
-        normalized = token[:-1] + "+00:00" if token.endswith("Z") else token
+    if len(value) < 10:
+        return None
+    if _ISO_DATE_RE.match(value):
+        normalized = value[:-1] + "+00:00" if value.endswith("Z") else value
         try:
             dt.datetime.fromisoformat(normalized)
         except ValueError:
             return None
-        return token
-    if _SLASH_DATE_RE.match(token):
+        return value
+    if _SLASH_DATE_RE.match(value):
         try:
-            dt.date.fromisoformat(token.replace("/", "-"))
+            dt.date.fromisoformat(value.replace("/", "-"))
         except ValueError:
             return None
-        return token
+        return value
     return None
-
-
-def _is_numeric_raw_value(value: Any) -> bool:
-    if isinstance(value, bool):
-        return False
-    if isinstance(value, int):
-        return True
-    if isinstance(value, float):
-        return math.isfinite(value)
-    if isinstance(value, str):
-        token = value.strip()
-        if _LEADING_ZERO_ID_RE.match(token):
-            return False
-        return _is_finite_float_str(token)
-    return False
 
 
 def _infer_column_and_values(
     original_name: str,
     raw_values: list[Any],
-) -> tuple[SQLiteType, LogicalType, list[int | float | str | None], list[str]]:
-    """Infer SQLite and logical types while enforcing LabBoard data-integrity invariants."""
-    cleaned: list[Any] = [None if _is_null_token(v) else v for v in raw_values]
-    non_null = [v for v in cleaned if v is not None]
-    warnings: list[str] = []
+) -> tuple[SQLiteType, LogicalType, tuple[int | float | str | None, ...], list[str]]:
+    """Infer SQLite and logical types in minimal passes while enforcing LabBoard invariants."""
+    cleaned: list[Any] = []
+    non_null: list[Any] = []
+    has_nested = False
+    has_leading_zero_id = False
 
+    for v in raw_values:
+        if v is None:
+            cleaned.append(None)
+            continue
+        if isinstance(v, str):
+            stripped = v.strip()
+            if not stripped or stripped.lower() in _NULL_SENTINELS:
+                cleaned.append(None)
+                continue
+            cleaned.append(stripped)
+            non_null.append(stripped)
+            if (
+                not has_leading_zero_id
+                and len(stripped) >= 2
+                and stripped[0] == "0"
+                and _LEADING_ZERO_ID_RE.match(stripped) is not None
+            ):
+                has_leading_zero_id = True
+            continue
+        if isinstance(v, float):
+            if math.isnan(v):
+                cleaned.append(None)
+                continue
+            cleaned.append(v)
+            non_null.append(v)
+            continue
+        if isinstance(v, (dict, list)):
+            has_nested = True
+        cleaned.append(v)
+        non_null.append(v)
+
+    warnings: list[str] = []
     if not non_null:
-        return "TEXT", "text", [None] * len(cleaned), warnings
+        return "TEXT", "text", tuple(None for _ in cleaned), warnings
 
     # 1. Nested dicts/lists -> serialize losslessly as JSON strings.
-    if any(isinstance(v, (dict, list)) for v in non_null):
-        serialized: list[int | float | str | None] = []
-        for v in cleaned:
-            if v is None:
-                serialized.append(None)
-            elif isinstance(v, (dict, list)):
-                serialized.append(json.dumps(v, ensure_ascii=False, sort_keys=True))
-            else:
-                serialized.append(str(v).strip() if isinstance(v, str) else str(v))
+    if has_nested:
+        serialized = tuple(
+            None
+            if v is None
+            else (
+                json.dumps(v, ensure_ascii=False, sort_keys=True)
+                if isinstance(v, (dict, list))
+                else (v if isinstance(v, str) else str(v))
+            )
+            for v in cleaned
+        )
         return "TEXT", "json_nested", serialized, warnings
 
     # 2. Leading-zero string IDs (^0\d+) MUST remain TEXT identifiers.
-    if any(isinstance(v, str) and _LEADING_ZERO_ID_RE.match(v.strip()) for v in non_null):
-        preserved = [
-            None if v is None else (v.strip() if isinstance(v, str) else str(v)) for v in cleaned
-        ]
+    if has_leading_zero_id:
+        preserved = tuple(
+            None if v is None else (v if isinstance(v, str) else str(v)) for v in cleaned
+        )
         return "TEXT", "identifier", preserved, warnings
 
+    first_non_null = non_null[0]
+
     # 3. Booleans (native bool or explicit true/false/yes/no strings; never 0/1).
-    if all(
-        isinstance(v, bool) or (isinstance(v, str) and v.strip().lower() in _BOOL_STRINGS)
-        for v in non_null
+    if isinstance(first_non_null, bool) or (
+        isinstance(first_non_null, str) and first_non_null.lower() in _BOOL_STRINGS
     ):
-        bool_vals: list[int | float | str | None] = []
+        if all(
+            isinstance(v, bool) or (isinstance(v, str) and v.lower() in _BOOL_STRINGS)
+            for v in non_null
+        ):
+            bool_vals = tuple(
+                None
+                if v is None
+                else (("true" if v else "false") if isinstance(v, bool) else str(v).lower())
+                for v in cleaned
+            )
+            return "TEXT", "boolean", bool_vals, warnings
+
+    # 4. Temporal (native date/datetime/time or strict ISO/YYYY/MM/DD strings; O(1) reject).
+    if _parse_temporal_value(first_non_null) is not None:
+        out_temporal: list[int | float | str | None] = []
+        all_temporal = True
         for v in cleaned:
             if v is None:
-                bool_vals.append(None)
-            elif isinstance(v, bool):
-                bool_vals.append("true" if v else "false")
+                out_temporal.append(None)
             else:
-                bool_vals.append(str(v).strip().lower())
-        return "TEXT", "boolean", bool_vals, warnings
+                parsed_t = _parse_temporal_value(v)
+                if parsed_t is None:
+                    all_temporal = False
+                    break
+                out_temporal.append(parsed_t)
+        if all_temporal:
+            return "TEXT", "temporal", tuple(out_temporal), warnings
 
-    # 4. Temporal (native date/datetime or strict ISO/YYYY-MM-DD strings).
-    temporal_parsed = [_parse_temporal_value(v) for v in non_null]
-    if all(item is not None for item in temporal_parsed):
-        out_temporal: list[int | float | str | None] = [
-            None if v is None else _parse_temporal_value(v) for v in cleaned
-        ]
-        return "TEXT", "temporal", out_temporal, warnings
-
-    # 5. Pure integers (never bools, never leading-zero string IDs).
-    if all(
-        (isinstance(v, int) and not isinstance(v, bool))
-        or (isinstance(v, str) and bool(_INT_RE.match(v.strip())))
-        for v in non_null
+    # 5. Pure integers (never bools, never leading-zero string IDs, guarded for SQLite 64-bit).
+    if (isinstance(first_non_null, int) and not isinstance(first_non_null, bool)) or (
+        isinstance(first_non_null, str) and _INT_RE.match(first_non_null) is not None
     ):
-        int_vals: list[int | float | str | None] = [
-            None if v is None else int(v.strip() if isinstance(v, str) else v) for v in cleaned
-        ]
-        return "INTEGER", "integer", int_vals, warnings
+        int_vals: list[int | float | str | None] = []
+        all_ints = True
+        overflow_sample: str | None = None
+        for v in cleaned:
+            if v is None:
+                int_vals.append(None)
+                continue
+            if isinstance(v, int) and not isinstance(v, bool):
+                iv = v
+            elif isinstance(v, str) and _INT_RE.match(v) is not None:
+                iv = int(v)
+            else:
+                all_ints = False
+                break
+            if iv < _SQLITE_INT_MIN or iv > _SQLITE_INT_MAX:
+                if overflow_sample is None:
+                    overflow_sample = str(v)
+            int_vals.append(iv)
+        if all_ints:
+            if overflow_sample is not None:
+                warnings.append(
+                    f"64-bit SQLite INTEGER overflow in '{original_name}' "
+                    f"(sample: {overflow_sample!r}); preserved all integer tokens "
+                    "losslessly as TEXT."
+                )
+                text_ints = tuple(
+                    None if v is None else (v if isinstance(v, str) else str(v)) for v in cleaned
+                )
+                return "TEXT", "text", text_ints, warnings
+            return "INTEGER", "integer", tuple(int_vals), warnings
 
-    # 6. Pure finite floats / mixed int+float.
-    if all(_is_numeric_raw_value(v) for v in non_null):
-        float_vals: list[int | float | str | None] = [
-            None if v is None else float(v.strip() if isinstance(v, str) else v) for v in cleaned
-        ]
-        return "REAL", "float", float_vals, warnings
+    # 6 & 7. Pure finite floats OR mixed numeric+text in one single parse pass.
+    float_vals: list[int | float | str | None] = []
+    numeric_count = 0
+    non_numeric_count = 0
+    non_numeric_samples: list[str] = []
+    seen_samples: set[str] = set()
 
-    # 7. Mixed numeric and non-numeric tokens: NEVER drop tokens to NULL; preserve as TEXT + warn.
-    numeric_count = sum(1 for v in non_null if _is_numeric_raw_value(v))
-    non_numeric_tokens = [
-        v.strip() if isinstance(v, str) else str(v)
-        for v in non_null
-        if not _is_numeric_raw_value(v)
-    ]
-    if numeric_count > 0 and non_numeric_tokens:
-        unique_samples = list(dict.fromkeys(non_numeric_tokens))[:5]
-        sample_str = ", ".join(repr(tok) for tok in unique_samples)
+    for v in cleaned:
+        if v is None:
+            if non_numeric_count == 0:
+                float_vals.append(None)
+            continue
+
+        parsed_f: float | None = None
+        if isinstance(v, bool):
+            parsed_f = None
+        elif isinstance(v, float):
+            parsed_f = v if math.isfinite(v) else None
+        elif isinstance(v, int):
+            try:
+                cand = float(v)
+            except OverflowError:
+                cand = math.nan
+            if math.isfinite(cand):
+                parsed_f = cand
+        elif isinstance(v, str):
+            try:
+                cand = float(v)
+            except (ValueError, OverflowError):
+                cand = math.nan
+            if math.isfinite(cand):
+                parsed_f = cand
+
+        if parsed_f is not None:
+            numeric_count += 1
+            if non_numeric_count == 0:
+                float_vals.append(parsed_f)
+        else:
+            non_numeric_count += 1
+            tok = v if isinstance(v, str) else str(v)
+            if len(non_numeric_samples) < 5 and tok not in seen_samples:
+                seen_samples.add(tok)
+                non_numeric_samples.append(tok)
+
+    if non_numeric_count == 0:
+        return "REAL", "float", tuple(float_vals), warnings
+
+    if numeric_count > 0:
+        sample_str = ", ".join(repr(tok) for tok in non_numeric_samples)
         warnings.append(
             f"Mixed numeric and non-numeric tokens in '{original_name}' "
-            f"({numeric_count} numeric, {len(non_numeric_tokens)} non-numeric; "
+            f"({numeric_count} numeric, {non_numeric_count} non-numeric; "
             f"samples: {sample_str}); preserved all values as TEXT without dropping tokens."
         )
 
-    text_vals: list[int | float | str | None] = [
-        None if v is None else (v.strip() if isinstance(v, str) else str(v)) for v in cleaned
-    ]
+    text_vals = tuple(None if v is None else (v if isinstance(v, str) else str(v)) for v in cleaned)
     return "TEXT", "text", text_vals, warnings
 
 
-def _load_sidecar(sidecar_path: Path | str | None) -> dict[str, Any]:
+def _load_sidecar(
+    sidecar_path: Path | str | None = None,
+    sidecar_data: Mapping[str, Any] | bytes | str | None = None,
+) -> dict[str, Any]:
+    if sidecar_path is not None and sidecar_data is not None:
+        raise IngestionError("Specify either sidecar_path or sidecar_data, not both.")
+    if sidecar_data is not None:
+        if isinstance(sidecar_data, Mapping):
+            return dict(sidecar_data)
+        try:
+            if isinstance(sidecar_data, bytes):
+                raw_text = sidecar_data.decode("utf-8-sig")
+            else:
+                raw_text = sidecar_data
+            parsed = json.loads(raw_text)
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise IngestionError(f"Failed to parse JSON sidecar payload: {exc}") from exc
+        if not isinstance(parsed, dict):
+            raise IngestionError("JSON sidecar payload must contain a top-level JSON object.")
+        return parsed
+
     if sidecar_path is None:
         return {}
     path = Path(sidecar_path)
@@ -376,7 +599,9 @@ def _apply_sidecar_and_build_columns(
     sidecar_raw: dict[str, Any],
     wrapper_metadata: dict[str, Any],
 ) -> tuple[
-    tuple[ParsedColumn, ...], tuple[dict[str, int | float | str | None], ...], dict[str, Any]
+    tuple[ParsedColumn, ...],
+    tuple[tuple[int | float | str | None, ...], ...],
+    dict[str, Any],
 ]:
     used_lower: set[str] = set()
     column_names: list[str] = []
@@ -390,11 +615,9 @@ def _apply_sidecar_and_build_columns(
         base_names.append(base_name)
         header_units.append(unit_hint)
 
-    # Match per-field sidecar dict entries to columns; keep remaining entries as dataset metadata.
     matched_sidecar_keys: set[str] = set()
     field_sidecars: list[dict[str, Any] | None] = [None] * len(headers)
 
-    # Build lookup index from key variants -> column index.
     exact_lookup: dict[str, int] = {}
     lower_lookup: dict[str, int] = {}
     for idx, (orig, base, col_name) in enumerate(
@@ -420,7 +643,7 @@ def _apply_sidecar_and_build_columns(
             dataset_metadata[key] = value
 
     parsed_columns: list[ParsedColumn] = []
-    typed_columns_data: list[list[int | float | str | None]] = []
+    typed_columns_data: list[tuple[int | float | str | None, ...]] = []
 
     for idx, (orig, col_name, unit_hint, field_meta) in enumerate(
         zip(headers, column_names, header_units, field_sidecars, strict=True)
@@ -467,29 +690,69 @@ def _apply_sidecar_and_build_columns(
         )
         typed_columns_data.append(typed_vals)
 
-    num_rows = len(raw_rows)
-    row_dicts: list[dict[str, int | float | str | None]] = []
-    for row_idx in range(num_rows):
-        row_dict: dict[str, int | float | str | None] = {
-            col.column_name: typed_columns_data[col_idx][row_idx]
-            for col_idx, col in enumerate(parsed_columns)
-        }
-        row_dicts.append(row_dict)
+    return tuple(parsed_columns), tuple(typed_columns_data), dataset_metadata
 
-    return tuple(parsed_columns), tuple(row_dicts), dataset_metadata
+
+def _strip_leading_comment_lines(text: str) -> tuple[str, list[str]]:
+    """Extract leading `#` comment preamble lines before the first header row."""
+    stream = io.StringIO(text, newline="")
+    comments: list[str] = []
+    while True:
+        pos = stream.tell()
+        line = stream.readline()
+        if not line:
+            return "", comments
+        stripped = line.lstrip()
+        if not stripped:
+            continue
+        if stripped.startswith("#"):
+            comments.append(stripped[1:].strip())
+            continue
+        stream.seek(pos)
+        return stream.read(), comments
 
 
 def _detect_csv_delimiter(text: str) -> str:
-    first_non_empty = ""
-    for line in text.splitlines():
-        if line.strip():
-            first_non_empty = line
+    """Detect delimiter over a bounded prefix using quote-aware CSV consistency scoring."""
+    sample_lines: list[str] = []
+    stream = io.StringIO(text, newline="")
+    for line in stream:
+        stripped = line.strip()
+        if not stripped:
+            continue
+        sample_lines.append(line.rstrip("\r\n"))
+        if len(sample_lines) >= 25:
             break
-    if "," in first_non_empty:
+
+    if not sample_lines:
         return ","
-    sample = "\n".join(text.splitlines()[:20])
+
+    sample_text = "\n".join(sample_lines)
+    best_delim: str | None = None
+    best_rank: tuple[float, int, int] = (-1.0, 0, -1)
+
+    for pref_idx, delim in enumerate(_DELIMITED_CANDIDATES):
+        try:
+            parsed = list(csv.reader(io.StringIO(sample_text, newline=""), delimiter=delim))
+        except csv.Error:
+            continue
+        widths = [len(row) for row in parsed if any(cell.strip() for cell in row)]
+        if not widths or widths[0] <= 1:
+            continue
+        w0 = widths[0]
+        if any(w > w0 for w in widths[1:]):
+            continue
+        consistent = sum(1 for w in widths if w == w0) / len(widths)
+        rank = (consistent, w0, len(_DELIMITED_CANDIDATES) - pref_idx)
+        if consistent >= 0.8 and rank > best_rank:
+            best_rank = rank
+            best_delim = delim
+
+    if best_delim is not None:
+        return best_delim
+
     try:
-        dialect = csv.Sniffer().sniff(sample, delimiters=",\t;|")
+        dialect = csv.Sniffer().sniff(sample_text, delimiters=",\t;|")
         return dialect.delimiter
     except csv.Error:
         return ","
@@ -497,60 +760,74 @@ def _detect_csv_delimiter(text: str) -> str:
 
 def _parse_delimited(
     raw_bytes: bytes,
-    path: Path,
+    label: str,
     source_format: Literal["csv", "tsv"],
-) -> tuple[list[str], list[list[Any]]]:
-    if b"\x00" in raw_bytes:
-        raise IngestionError(f"Corrupt {source_format.upper()} file '{path}': contains NUL bytes.")
-    try:
-        text = raw_bytes.decode("utf-8-sig")
-    except UnicodeDecodeError as exc:
-        raise IngestionError(f"Failed to decode '{path}' as UTF-8: {exc}") from exc
+) -> tuple[list[str], list[list[Any]], dict[str, Any]]:
+    text, detected_encoding = _decode_delimited_bytes(raw_bytes, label)
 
     if not text.strip():
-        raise IngestionError(f"Empty {source_format.upper()} file with no headers: '{path}'")
+        raise IngestionError(f"Empty {source_format.upper()} file with no headers: '{label}'")
 
-    delimiter = "\t" if source_format == "tsv" else _detect_csv_delimiter(text)
-    reader = csv.reader(io.StringIO(text, newline=""), delimiter=delimiter, strict=True)
+    body_text, preamble_comments = _strip_leading_comment_lines(text)
+    if not body_text.strip():
+        raise IngestionError(f"Empty {source_format.upper()} file with no headers: '{label}'")
+
+    delimiter = "\t" if source_format == "tsv" else _detect_csv_delimiter(body_text)
+    reader = csv.reader(io.StringIO(body_text, newline=""), delimiter=delimiter, strict=True)
     try:
         all_rows = list(reader)
     except csv.Error as exc:
-        raise IngestionError(f"Corrupt {source_format.upper()} file '{path}': {exc}") from exc
+        raise IngestionError(f"Corrupt {source_format.upper()} file '{label}': {exc}") from exc
 
     non_empty_rows = [row for row in all_rows if any(cell.strip() != "" for cell in row)]
     if not non_empty_rows:
-        raise IngestionError(f"Empty {source_format.upper()} file with no headers: '{path}'")
+        raise IngestionError(f"Empty {source_format.upper()} file with no headers: '{label}'")
 
     raw_headers = [cell.strip() for cell in non_empty_rows[0]]
     if not any(raw_headers):
-        raise IngestionError(f"Missing header row in '{path}'")
+        raise IngestionError(f"Missing header row in '{label}'")
 
-    # Trim empty trailing header columns only if data rows also have nothing there.
-    max_non_empty_col = len(raw_headers)
     for row in non_empty_rows[1:]:
         if len(row) > len(raw_headers):
             extra = row[len(raw_headers) :]
             if any(cell.strip() != "" for cell in extra):
                 raise IngestionError(
-                    f"Corrupt {source_format.upper()} file '{path}': row has {len(row)} columns "
+                    f"Corrupt {source_format.upper()} file '{label}': row has {len(row)} columns "
                     f"but header has {len(raw_headers)}."
                 )
+
+    # Trim empty trailing header columns only when data rows also have nothing there.
+    max_non_empty_col = len(raw_headers)
+    while max_non_empty_col > 1:
+        col_idx = max_non_empty_col - 1
+        if raw_headers[col_idx] != "":
+            break
+        if any(col_idx < len(row) and row[col_idx].strip() != "" for row in non_empty_rows[1:]):
+            break
+        max_non_empty_col -= 1
 
     headers = [
         h if h else f"col_{idx + 1}" for idx, h in enumerate(raw_headers[:max_non_empty_col])
     ]
+    n_headers = len(headers)
     data_rows: list[list[Any]] = []
     for row in non_empty_rows[1:]:
-        padded = list(row[: len(headers)])
-        if len(padded) < len(headers):
-            padded.extend([""] * (len(headers) - len(padded)))
+        padded = list(row[:n_headers])
+        if len(padded) < n_headers:
+            padded.extend([""] * (n_headers - len(padded)))
         data_rows.append(padded)
 
-    return headers, data_rows
+    extra_meta: dict[str, Any] = {}
+    if detected_encoding is not None:
+        extra_meta["detected_encoding"] = detected_encoding
+    if preamble_comments:
+        extra_meta["preamble_comments"] = preamble_comments
+    return headers, data_rows, extra_meta
 
 
 def _parse_xlsx_sheets(
-    path: Path,
+    raw_bytes: bytes,
+    label: str,
     *,
     sheet_name: str | None,
     all_sheets: bool,
@@ -558,45 +835,50 @@ def _parse_xlsx_sheets(
     if all_sheets and sheet_name is not None:
         raise IngestionError("Specify either sheet_name or all_sheets=True, not both.")
     try:
-        wb = openpyxl.load_workbook(filename=path, data_only=True)
+        wb = openpyxl.load_workbook(
+            filename=io.BytesIO(raw_bytes),
+            read_only=True,
+            data_only=True,
+        )
     except Exception as exc:  # noqa: BLE001
-        raise IngestionError(f"Failed to read XLSX workbook '{path}': {exc}") from exc
+        raise IngestionError(f"Failed to read XLSX workbook '{label}': {exc}") from exc
 
     try:
         if not wb.sheetnames:
-            raise IngestionError(f"XLSX workbook '{path}' contains no sheets.")
+            raise IngestionError(f"XLSX workbook '{label}' contains no sheets.")
         if sheet_name is not None:
             if sheet_name not in wb.sheetnames:
                 raise IngestionError(
-                    f"Sheet '{sheet_name}' not found in '{path}'. Available: {wb.sheetnames}"
+                    f"Sheet '{sheet_name}' not found in '{label}'. Available: {wb.sheetnames}"
                 )
             selected_sheets = [sheet_name]
         elif all_sheets:
             selected_sheets = list(wb.sheetnames)
         else:
-            active_title = wb.active.title if wb.active is not None else wb.sheetnames[0]
+            active_sheet = wb.active
+            active_title = (
+                active_sheet.title
+                if active_sheet is not None and active_sheet.title in wb.sheetnames
+                else wb.sheetnames[0]
+            )
             selected_sheets = [active_title]
 
         extracted: list[tuple[str, list[str], list[list[Any]]]] = []
         for title in selected_sheets:
             ws = wb[title]
-            raw_matrix = [list(row) for row in ws.iter_rows(values_only=True)]
-
-            # Drop completely empty rows (None or whitespace-only strings).
-            non_empty_rows = [
-                row
-                for row in raw_matrix
+            non_empty_rows: list[tuple[Any, ...]] = []
+            for row in ws.iter_rows(values_only=True):
                 if any(
                     cell is not None and (not isinstance(cell, str) or cell.strip() != "")
                     for cell in row
-                )
-            ]
+                ):
+                    non_empty_rows.append(row)
+
             if not non_empty_rows:
                 if all_sheets:
                     continue
-                raise IngestionError(f"Sheet '{title}' in '{path}' is empty with no headers.")
+                raise IngestionError(f"Sheet '{title}' in '{label}' is empty with no headers.")
 
-            # Find rightmost non-empty column across header and all rows.
             max_cols = max(len(r) for r in non_empty_rows)
             keep_indices: list[int] = []
             for col_idx in range(max_cols):
@@ -612,7 +894,7 @@ def _parse_xlsx_sheets(
             if not keep_indices:
                 if all_sheets:
                     continue
-                raise IngestionError(f"Sheet '{title}' in '{path}' has no non-empty columns.")
+                raise IngestionError(f"Sheet '{title}' in '{label}' has no non-empty columns.")
 
             header_row = non_empty_rows[0]
             headers: list[str] = []
@@ -628,7 +910,7 @@ def _parse_xlsx_sheets(
             extracted.append((title, headers, data_rows))
 
         if not extracted:
-            raise IngestionError(f"XLSX workbook '{path}' has no non-empty sheets.")
+            raise IngestionError(f"XLSX workbook '{label}' has no non-empty sheets.")
         return extracted
     finally:
         wb.close()
@@ -646,57 +928,56 @@ def _flatten_single_level(record: dict[str, Any]) -> dict[str, Any]:
     return flattened
 
 
-def _parse_jsonl_lines(text: str, path: Path) -> list[dict[str, Any]]:
+def _parse_jsonl_lines(text: str, label: str) -> list[dict[str, Any]]:
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     if not lines:
-        raise IngestionError(f"Empty JSONL file with no headers: '{path}'")
+        raise IngestionError(f"Empty JSONL file with no headers: '{label}'")
     jsonl_records: list[dict[str, Any]] = []
     for line_no, line in enumerate(lines, start=1):
         try:
             item = json.loads(line)
         except json.JSONDecodeError as line_exc:
             raise IngestionError(
-                f"Corrupt JSON/JSONL file '{path}' at line {line_no}: {line_exc}"
+                f"Corrupt JSON/JSONL file '{label}' at line {line_no}: {line_exc}"
             ) from line_exc
         if not isinstance(item, dict):
-            raise IngestionError(f"JSONL line {line_no} in '{path}' must be a JSON object.")
+            raise IngestionError(f"JSONL line {line_no} in '{label}' must be a JSON object.")
         jsonl_records.append(item)
     return jsonl_records
 
 
 def _parse_json_records(
     raw_bytes: bytes,
-    path: Path,
+    inner_path: Path,
+    label: str,
 ) -> tuple[list[str], list[list[Any]], dict[str, Any]]:
-    try:
-        text = raw_bytes.decode("utf-8-sig")
-    except UnicodeDecodeError as exc:
-        raise IngestionError(f"Failed to decode JSON file '{path}' as UTF-8: {exc}") from exc
-
+    text, detected_encoding = _decode_json_bytes(raw_bytes, label)
     stripped = text.strip()
     if not stripped:
-        raise IngestionError(f"Empty JSON file with no headers: '{path}'")
+        raise IngestionError(f"Empty JSON file with no headers: '{label}'")
 
     wrapper_metadata: dict[str, Any] = {}
+    if detected_encoding is not None:
+        wrapper_metadata["detected_encoding"] = detected_encoding
     records: list[dict[str, Any]]
 
-    if path.suffix.lower() in (".jsonl", ".ndjson"):
-        records = _parse_jsonl_lines(stripped, path)
+    if inner_path.suffix.lower() in (".jsonl", ".ndjson"):
+        records = _parse_jsonl_lines(stripped, label)
     else:
         try:
             parsed = json.loads(stripped)
         except json.JSONDecodeError as exc:
             lines = [line.strip() for line in stripped.splitlines() if line.strip()]
             if len(lines) > 1:
-                records = _parse_jsonl_lines(stripped, path)
+                records = _parse_jsonl_lines(stripped, label)
             else:
-                raise IngestionError(f"Corrupt JSON file '{path}': {exc}") from exc
+                raise IngestionError(f"Corrupt JSON file '{label}': {exc}") from exc
         else:
             if isinstance(parsed, list):
                 if not parsed:
-                    raise IngestionError(f"Empty JSON array with no headers: '{path}'")
+                    raise IngestionError(f"Empty JSON array with no headers: '{label}'")
                 if not all(isinstance(item, dict) for item in parsed):
-                    raise IngestionError(f"JSON array in '{path}' must contain only JSON objects.")
+                    raise IngestionError(f"JSON array in '{label}' must contain only JSON objects.")
                 records = parsed
             elif isinstance(parsed, dict):
                 selected_key: str | None = None
@@ -716,12 +997,12 @@ def _parse_json_records(
 
                 if selected_key is None:
                     raise IngestionError(
-                        f"JSON object in '{path}' does not contain a recognizable list of records."
+                        f"JSON object in '{label}' does not contain a recognizable list of records."
                     )
                 candidate_records = parsed[selected_key]
                 if not candidate_records:
                     raise IngestionError(
-                        f"JSON wrapper key '{selected_key}' in '{path}' is empty with no headers."
+                        f"JSON wrapper key '{selected_key}' in '{label}' is empty with no headers."
                     )
                 records = candidate_records
                 for k, v in parsed.items():
@@ -729,7 +1010,7 @@ def _parse_json_records(
                         wrapper_metadata[k] = v
             else:
                 raise IngestionError(
-                    f"JSON file '{path}' must be an array of objects, JSONL, or wrapper object."
+                    f"JSON file '{label}' must be an array of objects, JSONL, or wrapper object."
                 )
 
     flattened_records = [_flatten_single_level(rec) for rec in records]
@@ -742,12 +1023,156 @@ def _parse_json_records(
                 headers.append(key)
 
     if not headers:
-        raise IngestionError(f"JSON records in '{path}' contain no attributes/headers.")
+        raise IngestionError(f"JSON records in '{label}' contain no attributes/headers.")
 
     data_rows: list[list[Any]] = [
         [rec.get(header) for header in headers] for rec in flattened_records
     ]
     return headers, data_rows, wrapper_metadata
+
+
+def _ingest_bytes_with_timings(
+    raw_bytes: bytes,
+    *,
+    source_name: str,
+    source_path: str | None = None,
+    name: str | None = None,
+    format_override: SourceFormat | None = None,
+    sheet_name: str | None = None,
+    all_sheets: bool = False,
+    sidecar_path: Path | str | None = None,
+    sidecar_data: Mapping[str, Any] | bytes | str | None = None,
+    max_decompressed_bytes: int = MAX_DECOMPRESSED_BYTES,
+) -> tuple[list[ParsedDataset], float, float]:
+    """Ingest raw payload bytes and return (datasets, decode_parse_ms, type_inference_ms)."""
+    t_parse_start = time.perf_counter()
+    source_path_obj = Path(source_name)
+    label = source_path if source_path is not None else source_name
+    source_format, payload_bytes, inner_path, is_gzip = _resolve_format_and_payload(
+        raw_bytes,
+        source_path_obj,
+        format_override,
+        max_decompressed_bytes=max_decompressed_bytes,
+    )
+    sha256_hex = hashlib.sha256(raw_bytes).hexdigest()
+    sidecar_raw = _load_sidecar(sidecar_path=sidecar_path, sidecar_data=sidecar_data)
+    base_name = name.strip() if name and name.strip() else inner_path.stem
+
+    compression_meta: dict[str, Any] = {"compression": "gzip"} if is_gzip else {}
+
+    if source_format in ("csv", "tsv"):
+        headers, data_rows, delim_meta = _parse_delimited(payload_bytes, label, source_format)
+        t_parse_end = time.perf_counter()
+
+        t_infer_start = time.perf_counter()
+        merged_wrapper = {**compression_meta, **delim_meta}
+        columns, col_values, metadata = _apply_sidecar_and_build_columns(
+            headers, data_rows, sidecar_raw, merged_wrapper
+        )
+        t_infer_end = time.perf_counter()
+
+        return (
+            [
+                ParsedDataset(
+                    name=base_name,
+                    source_path=label,
+                    source_format=source_format,
+                    sheet_name=None,
+                    sha256=sha256_hex,
+                    sidecar_metadata=metadata,
+                    columns=columns,
+                    column_values=col_values,
+                )
+            ],
+            (t_parse_end - t_parse_start) * 1000.0,
+            (t_infer_end - t_infer_start) * 1000.0,
+        )
+
+    if source_format == "xlsx":
+        sheets = _parse_xlsx_sheets(
+            payload_bytes, label, sheet_name=sheet_name, all_sheets=all_sheets
+        )
+        t_parse_end = time.perf_counter()
+
+        t_infer_start = time.perf_counter()
+        datasets: list[ParsedDataset] = []
+        for ws_name, headers, data_rows in sheets:
+            columns, col_values, metadata = _apply_sidecar_and_build_columns(
+                headers, data_rows, sidecar_raw, compression_meta
+            )
+            dataset_name = f"{base_name}__{ws_name}" if all_sheets else base_name
+            datasets.append(
+                ParsedDataset(
+                    name=dataset_name,
+                    source_path=label,
+                    source_format="xlsx",
+                    sheet_name=ws_name,
+                    sha256=sha256_hex,
+                    sidecar_metadata=metadata,
+                    columns=columns,
+                    column_values=col_values,
+                )
+            )
+        t_infer_end = time.perf_counter()
+        return (
+            datasets,
+            (t_parse_end - t_parse_start) * 1000.0,
+            (t_infer_end - t_infer_start) * 1000.0,
+        )
+
+    # JSON / JSONL / NDJSON
+    headers, data_rows, wrapper_metadata = _parse_json_records(payload_bytes, inner_path, label)
+    t_parse_end = time.perf_counter()
+
+    t_infer_start = time.perf_counter()
+    merged_wrapper = {**compression_meta, **wrapper_metadata}
+    columns, col_values, metadata = _apply_sidecar_and_build_columns(
+        headers, data_rows, sidecar_raw, merged_wrapper
+    )
+    t_infer_end = time.perf_counter()
+
+    return (
+        [
+            ParsedDataset(
+                name=base_name,
+                source_path=label,
+                source_format="json",
+                sheet_name=None,
+                sha256=sha256_hex,
+                sidecar_metadata=metadata,
+                columns=columns,
+                column_values=col_values,
+            )
+        ],
+        (t_parse_end - t_parse_start) * 1000.0,
+        (t_infer_end - t_infer_start) * 1000.0,
+    )
+
+
+def ingest_bytes(
+    raw_bytes: bytes,
+    *,
+    source_name: str,
+    name: str | None = None,
+    format_override: SourceFormat | None = None,
+    sheet_name: str | None = None,
+    all_sheets: bool = False,
+    sidecar_data: Mapping[str, Any] | bytes | str | None = None,
+    max_decompressed_bytes: int = MAX_DECOMPRESSED_BYTES,
+) -> list[ParsedDataset]:
+    """Ingest raw in-memory bytes (CSV/TSV/XLSX/XLSM/JSON/JSONL/gzip) into ParsedDataset list."""
+    datasets, _, _ = _ingest_bytes_with_timings(
+        raw_bytes,
+        source_name=source_name,
+        source_path=source_name,
+        name=name,
+        format_override=format_override,
+        sheet_name=sheet_name,
+        all_sheets=all_sheets,
+        sidecar_data=sidecar_data,
+        max_decompressed_bytes=max_decompressed_bytes,
+    )
+    return datasets
 
 
 def ingest_file(
@@ -758,76 +1183,27 @@ def ingest_file(
     sheet_name: str | None = None,
     all_sheets: bool = False,
     sidecar_path: Path | str | None = None,
+    max_decompressed_bytes: int = MAX_DECOMPRESSED_BYTES,
 ) -> list[ParsedDataset]:
-    """Ingest a CSV, TSV, XLSX, or JSON/JSONL file into typed ParsedDataset objects."""
+    """Ingest a CSV, TSV, XLSX/XLSM, JSON/JSONL, or gzip file into typed ParsedDataset objects."""
     file_path = Path(path)
     if not file_path.exists() or not file_path.is_file():
         raise IngestionError(f"Source file not found: {file_path}")
 
-    source_format = _detect_format(file_path, format_override)
     try:
         raw_bytes = file_path.read_bytes()
     except OSError as exc:
         raise IngestionError(f"Unable to read '{file_path}': {exc}") from exc
 
-    sha256_hex = hashlib.sha256(raw_bytes).hexdigest()
-    sidecar_raw = _load_sidecar(sidecar_path)
-    base_name = name.strip() if name and name.strip() else file_path.stem
-
-    if source_format in ("csv", "tsv"):
-        headers, data_rows = _parse_delimited(raw_bytes, file_path, source_format)
-        columns, rows, metadata = _apply_sidecar_and_build_columns(
-            headers, data_rows, sidecar_raw, {}
-        )
-        return [
-            ParsedDataset(
-                name=base_name,
-                source_path=str(file_path),
-                source_format=source_format,
-                sheet_name=None,
-                sha256=sha256_hex,
-                sidecar_metadata=metadata,
-                columns=columns,
-                rows=rows,
-            )
-        ]
-
-    if source_format == "xlsx":
-        sheets = _parse_xlsx_sheets(file_path, sheet_name=sheet_name, all_sheets=all_sheets)
-        datasets: list[ParsedDataset] = []
-        for ws_name, headers, data_rows in sheets:
-            columns, rows, metadata = _apply_sidecar_and_build_columns(
-                headers, data_rows, sidecar_raw, {}
-            )
-            dataset_name = f"{base_name}__{ws_name}" if all_sheets else base_name
-            datasets.append(
-                ParsedDataset(
-                    name=dataset_name,
-                    source_path=str(file_path),
-                    source_format="xlsx",
-                    sheet_name=ws_name,
-                    sha256=sha256_hex,
-                    sidecar_metadata=metadata,
-                    columns=columns,
-                    rows=rows,
-                )
-            )
-        return datasets
-
-    # JSON / JSONL / NDJSON
-    headers, data_rows, wrapper_metadata = _parse_json_records(raw_bytes, file_path)
-    columns, rows, metadata = _apply_sidecar_and_build_columns(
-        headers, data_rows, sidecar_raw, wrapper_metadata
+    datasets, _, _ = _ingest_bytes_with_timings(
+        raw_bytes,
+        source_name=file_path.name,
+        source_path=str(file_path),
+        name=name,
+        format_override=format_override,
+        sheet_name=sheet_name,
+        all_sheets=all_sheets,
+        sidecar_path=sidecar_path,
+        max_decompressed_bytes=max_decompressed_bytes,
     )
-    return [
-        ParsedDataset(
-            name=base_name,
-            source_path=str(file_path),
-            source_format="json",
-            sheet_name=None,
-            sha256=sha256_hex,
-            sidecar_metadata=metadata,
-            columns=columns,
-            rows=rows,
-        )
-    ]
+    return datasets
