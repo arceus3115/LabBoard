@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from labboard_fabric.catalog import FabricCatalog
 from labboard_fabric.ingest import MAX_DECOMPRESSED_BYTES
@@ -20,9 +20,13 @@ from labboard_fabric.models import (
     SourceFormat,
 )
 from labboard_fabric.organize import (
+    auto_align_datasets,
     create_aligned_view,
+    create_auto_linked_view,
     create_linked_view,
     describe_for_dashboard,
+    plan_alignment,
+    plan_entity_link,
     preview_entity_link,
     suggest_attribute_alignments,
     suggest_entity_links,
@@ -183,6 +187,52 @@ class FabricWorkspace:
         """Return advisory cross-dataset attribute alignment suggestions."""
         return suggest_attribute_alignments(self._catalog, dataset_ids, min_score=min_score)
 
+    def plan_alignment(
+        self,
+        dataset_ids: Sequence[str] | None = None,
+        *,
+        view_id: str | None = None,
+        title: str | None = None,
+        allow_unit_mismatch: bool = False,
+        include_unmapped_attributes: bool = True,
+        min_score: float = 0.45,
+        replace_existing: bool = False,
+    ) -> dict[str, Any]:
+        """Plan a multi-dataset transitive vertical alignment with unit-conflict separation."""
+        return plan_alignment(
+            self._catalog,
+            dataset_ids,
+            view_id=view_id,
+            title=title,
+            allow_unit_mismatch=allow_unit_mismatch,
+            include_unmapped_attributes=include_unmapped_attributes,
+            min_score=min_score,
+            replace_existing=replace_existing,
+        )
+
+    def auto_align_datasets(
+        self,
+        dataset_ids: Sequence[str] | None = None,
+        *,
+        view_id: str | None = None,
+        title: str | None = None,
+        allow_unit_mismatch: bool = False,
+        include_unmapped_attributes: bool = True,
+        min_score: float = 0.45,
+        replace_existing: bool = False,
+    ) -> OrganizedViewDescriptor:
+        """Plan and materialize a multi-dataset aligned union view in one call."""
+        return auto_align_datasets(
+            self._catalog,
+            dataset_ids,
+            view_id=view_id,
+            title=title,
+            allow_unit_mismatch=allow_unit_mismatch,
+            include_unmapped_attributes=include_unmapped_attributes,
+            min_score=min_score,
+            replace_existing=replace_existing,
+        )
+
     def create_aligned_view(self, spec: AlignmentSpec) -> OrganizedViewDescriptor:
         """Create and register a non-destructive aligned union view across datasets."""
         return create_aligned_view(self._catalog, spec)
@@ -195,6 +245,64 @@ class FabricWorkspace:
     ) -> list[LinkCandidateSuggestion]:
         """Return advisory entity-link key candidates across datasets and views."""
         return suggest_entity_links(self._catalog, target_ids, min_overlap=min_overlap)
+
+    def plan_entity_link(
+        self,
+        left_id: str,
+        right_id: str,
+        *,
+        view_id: str | None = None,
+        title: str | None = None,
+        left_keys: Sequence[str] | None = None,
+        right_keys: Sequence[str] | None = None,
+        join_type: Literal["left", "inner"] = "left",
+        allow_many_to_many: bool = False,
+        replace_existing: bool = False,
+    ) -> dict[str, Any]:
+        """Plan an auto-preconditioned entity link across two datasets or views."""
+        return plan_entity_link(
+            self._catalog,
+            left_id,
+            right_id,
+            view_id=view_id,
+            title=title,
+            left_keys=left_keys,
+            right_keys=right_keys,
+            join_type=join_type,
+            allow_many_to_many=allow_many_to_many,
+            replace_existing=replace_existing,
+        )
+
+    def create_auto_linked_view(
+        self,
+        left_id: str,
+        right_id: str,
+        *,
+        view_id: str | None = None,
+        title: str | None = None,
+        left_keys: Sequence[str] | None = None,
+        right_keys: Sequence[str] | None = None,
+        join_type: Literal["left", "inner"] = "left",
+        allow_many_to_many: bool = False,
+        replace_existing: bool = False,
+        canonicalize_keys: bool | None = None,
+        right_prefix: str | None = None,
+    ) -> OrganizedViewDescriptor:
+        """Plan and materialize an auto-preconditioned entity-linked view."""
+        return create_auto_linked_view(
+            self._catalog,
+            left_id,
+            right_id,
+            view_id=view_id,
+            title=title,
+            left_keys=left_keys,
+            right_keys=right_keys,
+            join_type=join_type,
+            allow_many_to_many=allow_many_to_many,
+            replace_existing=replace_existing,
+            canonicalize_keys=canonicalize_keys,
+            right_prefix=right_prefix,
+        )
 
     def preview_entity_link(self, spec: EntityLinkSpec) -> LinkDiagnostics:
         """Preview join cardinality, coverage, unmatched keys, and fan-out risk."""
