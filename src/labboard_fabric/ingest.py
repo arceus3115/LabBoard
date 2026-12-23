@@ -81,7 +81,14 @@ _UNIT_ALIASES: dict[str, str] = {
     "ug/ml": "ug/mL",
     "µg/ml": "ug/mL",
     "μg/ml": "ug/mL",
+    "ug/l": "ug/L",
+    "µg/l": "ug/L",
+    "μg/l": "ug/L",
     "mg/ml": "mg/mL",
+    "mg/l": "mg/L",
+    "ng/ml": "ng/mL",
+    "ng/l": "ng/L",
+    "pg/ml": "pg/mL",
     "°c": "degC",
     "℃": "degC",
     "degc": "degC",
@@ -90,6 +97,16 @@ _UNIT_ALIASES: dict[str, str] = {
     "%": "%",
     "pct": "%",
     "percent": "%",
+    "day": "days",
+    "days": "days",
+    "wk": "weeks",
+    "wks": "weeks",
+    "week": "weeks",
+    "weeks": "weeks",
+    "mo": "months",
+    "mos": "months",
+    "month": "months",
+    "months": "months",
     "yr": "years",
     "yrs": "years",
     "year": "years",
@@ -340,6 +357,30 @@ def _decode_json_bytes(raw_bytes: bytes, label: str) -> tuple[str, str | None]:
         raise IngestionError(f"Failed to decode JSON file '{label}' as UTF-8: {exc}") from exc
 
 
+def _parse_finite_float(value: Any) -> float | None:
+    """Parse a scalar token into a finite float, or return None without raising."""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, int):
+        try:
+            cand = float(value)
+        except OverflowError:
+            return None
+        return cand if math.isfinite(cand) else None
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped:
+            return None
+        try:
+            cand = float(stripped)
+        except (ValueError, OverflowError):
+            return None
+        return cand if math.isfinite(cand) else None
+    return None
+
+
 def _parse_temporal_value(value: Any) -> str | None:
     if isinstance(value, (dt.datetime, dt.date, dt.time)):
         return value.isoformat()
@@ -511,26 +552,7 @@ def _infer_column_and_values(
                 float_vals.append(None)
             continue
 
-        parsed_f: float | None = None
-        if isinstance(v, bool):
-            parsed_f = None
-        elif isinstance(v, float):
-            parsed_f = v if math.isfinite(v) else None
-        elif isinstance(v, int):
-            try:
-                cand = float(v)
-            except OverflowError:
-                cand = math.nan
-            if math.isfinite(cand):
-                parsed_f = cand
-        elif isinstance(v, str):
-            try:
-                cand = float(v)
-            except (ValueError, OverflowError):
-                cand = math.nan
-            if math.isfinite(cand):
-                parsed_f = cand
-
+        parsed_f = _parse_finite_float(v)
         if parsed_f is not None:
             numeric_count += 1
             if non_numeric_count == 0:
