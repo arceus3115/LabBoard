@@ -70,3 +70,41 @@ Measured on macOS, Python `3.13.12`, NumPy `2.5.0`, Pydantic `2.12.4`, `openpyxl
 | **>64-bit integer barcodes (`99999999999999999999`)** | Crashed `sqlite3.executemany` with `OverflowError`. | Preserved losslessly as `TEXT` (`identifier` when compact/unique) with explicit `coercion_warnings`. |
 | **Excel `.xlsm` workbooks & `datetime.time` cells** | `.xlsm` rejected; `dt.time` fell back to `text`. | `.xlsm` supported via streaming `openpyxl`; `dt.time` classifies as `temporal`. |
 | **Mid-registration cataloging exception** | Left orphaned `raw__*` table in SQLite. | Atomic cleanup drops partial `raw__*` tables and deletes uncommitted `_lb_datasets` entries. |
+
+---
+
+## 5. GUI Loading Latency (`/api/targets/<id>/visibility`, `/api/workspace`, upload)
+
+**Branch:** `feat/loading-perf-and-visibility-api` · **Implementation:** `src/labboard_fabric/visibility_engine.py`, `src/labboard_fabric/visibility_api.py` · **Guard test:** `tests/test_loading_perf_and_diagnostics_api.py` (`< 120 ms` best-of-5 on `10,000 × 25`).
+
+Measured in-process through `LabBoardMiddleware.dispatch` (no socket), median of 7 runs, Apple Silicon, Python 3.13, `csv_10k_mixed` workload (`10,000 × 25`: 20 numeric measures, each with its own NULL pattern, plus one `<LOD` TEXT column).
+
+| Metric | Before (`query_rows(limit=None)` + Python loops) | After (one tuple scan + NumPy) | Change |
+| :--- | ---: | ---: | ---: |
+| **`GET /visibility` (default preview, 500 rows)** | `1,569 ms` | **`66 ms`** | **≈ 23× faster** |
+| `GET /visibility?limit=1500` | `1,569 ms` | `73 ms` | ≈ 21× faster |
+| `GET /visibility`, `10,000 × 25` with no NULLs | — | `49 ms` | — |
+| `GET /workspace` snapshot (4 datasets, unchanged catalog) | `23.6 ms` | **`1.2 ms`** | ≈ 20× faster (cached suggestions) |
+| Sequential 4-file upload batch (`5,000 × 14` each), total | `344 ms` | `321 ms` with `include_suggestions=false` on files 1–3 | `23 ms` saved per batch; grows with dataset count |
+
+All numeric pair statistics match the previous implementation (`n_paired`, `r`, `rho`, `slope`, `intercept` for all `24` returned pairs agree within rounding) and an independent pure-Python oracle in the test suite.
+
+### Root Causes Eliminated
+
+1. **Whole-table boxing (`server.py`):** `query_rows(limit=None)` built `10,000` `dict` objects (`250,000` boxed cells) per request and every analysis re-read them. The endpoint now fetches only the preview page (`LIMIT/OFFSET`, default `500`, cap `1,500`) and runs **one** `SELECT <needed quoted cols> FROM <relation>` with `cursor.row_factory = None` into column-major `float64` arrays plus a finite mask.
+2. **Per-pair Python loops (`M(M-1)/2` pairs × `N` rows):** Pearson, OLS, and `n_paired` now come from five BLAS matrix products over mean/σ-standardized columns. Pairwise-complete NULL handling is preserved exactly (`mask.T @ mask` counts, masked sums).
+3. **`M(M-1)` Python sorts for Spearman:** columns are argsorted once. Pairs whose columns share a NULL pattern reuse the column ranks through one matrix product. Other pairs recompute tie-aware average ranks inside the pair's complete rows with one `cumsum` over the shared sort order, so `rho` stays **exact** under pairwise deletion (no global-rank approximation).
+4. **Grouped statistics:** `eta_squared` for every `dimension × measure` pair uses `np.bincount` over integer group codes. Box stats (`n`, `min`, `q25`, `median`, `q75`, `max`, `mean`, `sd`, `n_zero`) run only for the top `24` pairs by a stable radix sort of codes over the already-sorted measure column.
+5. **Repeated suggestion recomputation (`LabBoardMiddleware`):** `(alignment, link)` suggestions are cached by `(((dataset_id, sha256), …), (view descriptor JSON, …))`. `POST /api/datasets/upload` accepts `include_suggestions=false` (multipart field or query parameter) so intermediate files of a multi-file batch skip suggestion work.
+
+### Remaining Cost Profile (`10,000 × 25`, distinct NULL pattern per column)
+
+| Stage | Approx. share |
+| :--- | ---: |
+| SQLite tuple scan + column transpose | `13 ms` |
+| Exact pairwise-deletion Spearman (`190` pairs, `380` subset rankings) | `24 ms` |
+| Shared argsort, histograms, grouped/temporal box stats | `14 ms` |
+| JSON encoding of the response (`≈ 0.6 MB`) | `5 ms` |
+| Preview rows, descriptor, assembly | `10 ms` |
+
+When all measures share one NULL pattern (or none), Spearman collapses to one matrix product and the endpoint stays near the scan + JSON floor (`49 ms` in the NULL-free case).

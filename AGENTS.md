@@ -24,6 +24,8 @@ It ingests multi-format instrument exports and metadata tables, catalogs their a
 | :--- | :--- |
 | [README.md](README.md) | Project overview, architecture diagram, `FabricWorkspace` quickstart, and hygiene workflow. |
 | [docs/architecture/data-agnostic-fabric.md](docs/architecture/data-agnostic-fabric.md) | Three-layer `labboard_fabric` architecture, data contracts, organization views, and future DuckDB/Pyodide evolution. |
+| [docs/architecture/whiteboard-gui.md](docs/architecture/whiteboard-gui.md) | Zero-dependency local HTTP middleware, multipart upload API, monochrome whiteboard/terminal UI, and siloed SVG visibility graphs. |
+| [docs/performance/ingestion-benchmarks.md](docs/performance/ingestion-benchmarks.md) | `IngestionMetrics` definitions, before/after benchmark measurements, optimization root causes, and edge-case matrix. |
 | [docs/research/heterogeneous-data-fabric.md](docs/research/heterogeneous-data-fabric.md) | Multi-machine dataset analysis, scientific boundary, standards synthesis (BIDS, Frictionless, Schema-on-Read), and runtime stack evaluation. |
 | [docs/research/alternatives-and-licensing.md](docs/research/alternatives-and-licensing.md) | Alternative tools comparison, free/open-source license matrix (and traps to avoid), and high-leverage technical decisions for `M0`–`M5`. |
 | [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md) | Milestone breakdown (`M0`–`M6`), acceptance criteria, and browser feasibility checks. |
@@ -34,9 +36,10 @@ It ingests multi-format instrument exports and metadata tables, catalogs their a
 
 | Path | Purpose |
 | :--- | :--- |
-| `src/labboard_fabric/` | Core ingestion, SQLite catalog, profiling, alignment, entity linking, and `FabricWorkspace` API. |
-| `tests/` | Automated unit, integration, and repository hygiene tests. |
+| `src/labboard_fabric/` | Core ingestion, SQLite catalog, profiling, alignment, entity linking, benchmarks, local HTTP middleware, static monochrome GUI, and `FabricWorkspace` API. |
+| `tests/` | Automated unit, integration, ingestion performance/edge-case, GUI middleware, and repository hygiene tests. |
 | `tests/fixtures/` | Deterministic synthetic multi-machine fixtures (`CSV`, `TSV`, `JSON`, sidecars, `XLSX`). |
+| `scripts/benchmark_ingestion.py` | Repeatable multi-format ingestion benchmark CLI. |
 | `scripts/hygiene/` | Secrets, file, lint, test, and dependency vulnerability check scripts. |
 
 ## Development Cycle

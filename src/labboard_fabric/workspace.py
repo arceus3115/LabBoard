@@ -21,6 +21,7 @@ from labboard_fabric.models import (
 )
 from labboard_fabric.organize import (
     auto_align_datasets,
+    compute_entity_overlap_upset,
     create_aligned_view,
     create_auto_linked_view,
     create_linked_view,
@@ -311,6 +312,16 @@ class FabricWorkspace:
     def create_linked_view(self, spec: EntityLinkSpec) -> OrganizedViewDescriptor:
         """Create and register a non-destructive entity-linked view."""
         return create_linked_view(self._catalog, spec)
+
+    def compute_entity_overlap_upset(
+        self,
+        dataset_ids: Sequence[str] | None = None,
+        max_datasets: int = 6,
+    ) -> dict[str, Any]:
+        """Return UpSet-style exclusive entity-ID overlap intersections across datasets."""
+        return compute_entity_overlap_upset(
+            self._catalog, dataset_ids=dataset_ids, max_datasets=max_datasets
+        )
 
     def describe_for_dashboard(self, target_id: str) -> OrganizedViewDescriptor:
         """Return a uniform dashboard-readiness descriptor for any dataset or view."""
