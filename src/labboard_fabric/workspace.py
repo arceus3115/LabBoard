@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 from labboard_fabric.catalog import FabricCatalog
+from labboard_fabric.ingest import MAX_DECOMPRESSED_BYTES
 from labboard_fabric.models import (
     AlignmentCandidateSuggestion,
     AlignmentSpec,
     DatasetRecord,
     EntityLinkSpec,
+    IngestionMetrics,
     LinkCandidateSuggestion,
     LinkDiagnostics,
     OrganizedViewDescriptor,
@@ -32,11 +34,17 @@ class FabricWorkspace:
 
     def __init__(self, db_path: Path | str = ":memory:") -> None:
         self._catalog = FabricCatalog(db_path)
+        self._metrics_history: list[IngestionMetrics] = []
 
     @property
     def catalog(self) -> FabricCatalog:
         """Return the underlying FabricCatalog instance."""
         return self._catalog
+
+    @property
+    def ingestion_metrics_history(self) -> tuple[IngestionMetrics, ...]:
+        """Return recorded ingestion performance metrics in chronological order."""
+        return tuple(self._metrics_history)
 
     def close(self) -> None:
         """Close the underlying SQLite catalog connection."""
@@ -48,6 +56,32 @@ class FabricWorkspace:
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         self.close()
 
+    def add_dataset_with_metrics(
+        self,
+        path: Path | str,
+        *,
+        name: str | None = None,
+        format_override: SourceFormat | None = None,
+        sheet_name: str | None = None,
+        all_sheets: bool = False,
+        sidecar_path: Path | str | None = None,
+        max_decompressed_bytes: int = MAX_DECOMPRESSED_BYTES,
+        measure_memory: bool = False,
+    ) -> tuple[list[DatasetRecord], IngestionMetrics]:
+        """Ingest and register dataset(s) from a file, returning records and telemetry."""
+        records, metrics = self._catalog.register_file_with_metrics(
+            path,
+            name=name,
+            format_override=format_override,
+            sheet_name=sheet_name,
+            all_sheets=all_sheets,
+            sidecar_path=sidecar_path,
+            max_decompressed_bytes=max_decompressed_bytes,
+            measure_memory=measure_memory,
+        )
+        self._metrics_history.append(metrics)
+        return records, metrics
+
     def add_dataset(
         self,
         path: Path | str,
@@ -57,16 +91,72 @@ class FabricWorkspace:
         sheet_name: str | None = None,
         all_sheets: bool = False,
         sidecar_path: Path | str | None = None,
+        max_decompressed_bytes: int = MAX_DECOMPRESSED_BYTES,
     ) -> list[DatasetRecord]:
         """Ingest and register one or more datasets from a source file."""
-        return self._catalog.register_file(
+        records, _ = self.add_dataset_with_metrics(
             path,
             name=name,
             format_override=format_override,
             sheet_name=sheet_name,
             all_sheets=all_sheets,
             sidecar_path=sidecar_path,
+            max_decompressed_bytes=max_decompressed_bytes,
         )
+        return records
+
+    def add_dataset_bytes_with_metrics(
+        self,
+        raw_bytes: bytes,
+        *,
+        source_name: str,
+        name: str | None = None,
+        format_override: SourceFormat | None = None,
+        sheet_name: str | None = None,
+        all_sheets: bool = False,
+        sidecar_data: Mapping[str, Any] | bytes | str | None = None,
+        max_decompressed_bytes: int = MAX_DECOMPRESSED_BYTES,
+        measure_memory: bool = False,
+    ) -> tuple[list[DatasetRecord], IngestionMetrics]:
+        """Ingest and register dataset(s) from in-memory bytes, returning records and metrics."""
+        records, metrics = self._catalog.register_bytes_with_metrics(
+            raw_bytes,
+            source_name=source_name,
+            name=name,
+            format_override=format_override,
+            sheet_name=sheet_name,
+            all_sheets=all_sheets,
+            sidecar_data=sidecar_data,
+            max_decompressed_bytes=max_decompressed_bytes,
+            measure_memory=measure_memory,
+        )
+        self._metrics_history.append(metrics)
+        return records, metrics
+
+    def add_dataset_bytes(
+        self,
+        raw_bytes: bytes,
+        *,
+        source_name: str,
+        name: str | None = None,
+        format_override: SourceFormat | None = None,
+        sheet_name: str | None = None,
+        all_sheets: bool = False,
+        sidecar_data: Mapping[str, Any] | bytes | str | None = None,
+        max_decompressed_bytes: int = MAX_DECOMPRESSED_BYTES,
+    ) -> list[DatasetRecord]:
+        """Ingest and register one or more datasets from raw payload bytes."""
+        records, _ = self.add_dataset_bytes_with_metrics(
+            raw_bytes,
+            source_name=source_name,
+            name=name,
+            format_override=format_override,
+            sheet_name=sheet_name,
+            all_sheets=all_sheets,
+            sidecar_data=sidecar_data,
+            max_decompressed_bytes=max_decompressed_bytes,
+        )
+        return records
 
     def list_datasets(self) -> list[DatasetRecord]:
         """List all registered raw datasets in registration order."""

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from labboard_fabric.benchmarks import run_ingestion_benchmark_suite
 from labboard_fabric.catalog import FabricCatalog, quote_ident
 from labboard_fabric.exceptions import (
     CatalogNotFoundError,
@@ -11,7 +12,7 @@ from labboard_fabric.exceptions import (
     SchemaAlignmentError,
     UnitConflictError,
 )
-from labboard_fabric.ingest import ParsedColumn, ParsedDataset, ingest_file
+from labboard_fabric.ingest import ParsedColumn, ParsedDataset, ingest_bytes, ingest_file
 from labboard_fabric.models import (
     AlignmentCandidateSuggestion,
     AlignmentSpec,
@@ -21,6 +22,7 @@ from labboard_fabric.models import (
     DashboardRole,
     DatasetRecord,
     EntityLinkSpec,
+    IngestionMetrics,
     LinkCandidateSuggestion,
     LinkDiagnostics,
     LogicalType,
@@ -54,6 +56,7 @@ __all__ = [
     "FabricError",
     "FabricWorkspace",
     "IngestionError",
+    "IngestionMetrics",
     "LinkCandidateSuggestion",
     "LinkDiagnostics",
     "LinkIntegrityError",
@@ -70,9 +73,11 @@ __all__ = [
     "create_aligned_view",
     "create_linked_view",
     "describe_for_dashboard",
+    "ingest_bytes",
     "ingest_file",
     "preview_entity_link",
     "quote_ident",
+    "run_ingestion_benchmark_suite",
     "suggest_attribute_alignments",
     "suggest_entity_links",
 ]

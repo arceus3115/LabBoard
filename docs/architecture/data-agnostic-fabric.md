@@ -84,10 +84,12 @@ Layer 1 (`ingest_file`) parses heterogeneous local files without `pandas`-style 
 
 | Format | Handling Details |
 | :--- | :--- |
-| **`CSV` / `TSV`** | Decodes UTF-8 and UTF-8-SIG (`utf-8-sig`), detects delimiters safely, and reads raw string tokens directly without implicit numeric casting. |
-| **`XLSX`** | Reads via `openpyxl` (`data_only=True`). Supports loading a named worksheet (`sheet_name`) or all non-empty worksheets (`all_sheets=True`). Skips empty trailing rows and columns while preserving raw cell types. |
+| **`CSV` / `TSV`** | Decodes UTF-8, UTF-8-SIG, UTF-16 BOM, and Windows-1252 (`cp1252`) fallback; quote-aware delimiter detection; captures leading `#` preamble comments into `sidecar_metadata["preamble_comments"]`; trims trailing empty ghost columns while reading raw string tokens directly without implicit numeric casting. |
+| **`XLSX` / `XLSM`** | Streams via `openpyxl` (`read_only=True, data_only=True`) over in-memory bytes. Supports loading a named worksheet (`sheet_name`) or all non-empty worksheets (`all_sheets=True`). Preserves `date`/`datetime`/`time` temporals and skips empty trailing rows and columns. |
 | **`JSON` / `JSONL`** | Accepts arrays of objects (`[{...}]`), line-delimited JSON (`.jsonl`/`.ndjson`), and wrapper objects (`{"data": [...]}` or `{"records": [...]}`). Flattens single-level nested scalar dictionaries (`{"acq": {"tr": 2000}}` $\rightarrow$ `acq.tr`) while serializing deeper nested lists or objects losslessly as JSON strings (`logical_type="json_nested"`). |
-| **BIDS-Style Sidecars** | `sidecar_path` attaches dataset-level scalar metadata (e.g., `Manufacturer`, `MagneticFieldStrength`) to `DatasetRecord.sidecar_metadata` and per-field metadata (`Units`, `Description`) to matching attributes. |
+| **Gzipped Streams (`.gz`)** | Transparently decompresses `.csv.gz`, `.tsv.gz`, `.tab.gz`, `.json.gz`, `.jsonl.gz`, and `.ndjson.gz` (plus `.gz` with `format_override`) under a `128 MiB` decompression guard (`MAX_DECOMPRESSED_BYTES`), recording `"compression": "gzip"` in metadata. |
+| **In-Memory Bytes (`ingest_bytes`)** | `ingest_bytes(...)`, `FabricCatalog.register_bytes(...)`, and `FabricWorkspace.add_dataset_bytes(...)` ingest uploaded streams directly without temporary disk writes, returning optional `IngestionMetrics` telemetry. |
+| **BIDS-Style Sidecars** | `sidecar_path` or `sidecar_data` attaches dataset-level scalar metadata (e.g., `Manufacturer`, `MagneticFieldStrength`) to `DatasetRecord.sidecar_metadata` and per-field metadata (`Units`, `Description`) to matching attributes. |
 
 ### 3.2 Provenance & Deterministic Error Handling
 
@@ -102,7 +104,8 @@ Layer 1 (`ingest_file`) parses heterogeneous local files without `pandas`-style 
 1. **Leading-Zero Identifier Preservation:** Any string column containing leading-zero digit strings matching `^0\d+$` (e.g., `"0042"`, `"0105"`) stays `sqlite_type="TEXT"` and `logical_type="identifier"`. It is never cast to integer `42`.
 2. **`0` vs. `NULL` Separation:** Empty strings (`""`), `None`, and explicit null sentinels (`"NA"`, `"N/A"`, `"null"`, `"NULL"`, `"NaN"`) map to SQL `NULL` (`n_null`). Numeric zeros (`"0"`, `0`, `0.0`) remain numeric zero and increment `n_zero` and `n_non_null`.
 3. **Mixed Numeric + Text Token Safety:** When a numeric column contains non-null text tokens (e.g., `[1.2, 3.4, "<LOD"]`), LabBoard never drops `"<LOD"` to `NULL`. It keeps the column as `sqlite_type="TEXT"` and appends an explicit explanation to `AttributeProfile.coercion_warnings`.
-4. **Unit Hint Extraction Without Conversion:**
+4. **64-Bit SQLite Integer Overflow Protection:** Integer tokens exceeding signed 64-bit bounds (`[-2^63, 2^63 - 1]`, such as 20-digit barcode IDs) stay lossless `TEXT` with an explicit `coercion_warnings` entry instead of crashing SQLite or losing precision in `REAL`.
+5. **Unit Hint Extraction Without Conversion:**
    - Trailing parenthesized or bracketed header suffixes (`TR (ms)` $\rightarrow$ `raw_unit="ms"`, `hippocampus_vol [mm3]` $\rightarrow$ `raw_unit="mm3"`) populate `UnitHint(source="header")` while leaving `original_name` untouched.
    - BIDS sidecar `Units` entries populate `UnitHint(source="sidecar")`.
    - If both a header unit and a sidecar `Units` value exist and disagree, LabBoard preserves a deterministic unit hint and records a warning in `coercion_warnings`. Units are never silently converted.

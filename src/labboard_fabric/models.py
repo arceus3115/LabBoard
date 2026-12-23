@@ -215,3 +215,28 @@ class OrganizedViewDescriptor(BaseModel):
     attribute_coverage: dict[str, dict[str, float]]
     link_diagnostics: LinkDiagnostics | None = None
     warnings: tuple[str, ...] = ()
+
+
+class IngestionMetrics(BaseModel):
+    """Quantitative stage-latency, throughput, query, and memory metrics for an ingestion run."""
+
+    model_config = _FROZEN_CONFIG
+
+    dataset_ids: tuple[str, ...]
+    source_name: str
+    source_format: SourceFormat
+    input_bytes: int
+    total_rows: int
+    total_columns: int
+    total_cells: int
+    decode_parse_ms: float
+    type_inference_ms: float
+    sqlite_load_ms: float
+    catalog_profile_ms: float
+    total_ms: float
+    rows_per_second: float
+    cells_per_second: float
+    mib_per_second: float
+    sqlite_query_count: int
+    peak_memory_mib: float | None = None
+    memory_amplification_ratio: float | None = None
