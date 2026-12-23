@@ -4574,10 +4574,10 @@
     const barH = 22;
     const leftY = 34;
     const rightY = compact ? 84 : 98;
-    const gaugeY = rightY + 62;
+    const gaugeY = rightY + (compact ? 60 : 76);
     const bucketsPresent = !compact && d.buckets && Object.keys(d.buckets).length > 0;
     const breakdownPresent = !compact && d.breakdown && Object.keys(d.breakdown).length > 0;
-    const H = compact ? gaugeY + 44 : gaugeY + 130 + (breakdownPresent ? 84 : 0);
+    const H = compact ? gaugeY + 72 : gaugeY + (breakdownPresent ? 176 : 90);
 
     const svg = makeChartSvg(
       W,
@@ -4676,34 +4676,46 @@
       rightY + barH + 16
     );
 
-    // Cardinality & row-multiplier gauge.
+    // Cardinality & row-multiplier gauge (stacked cleanly in left column so long tags never overlap the track).
+    const capExceeded = Boolean(opts.mnCapExceeded);
     const blocked = d.cardinality === "M:N" && !(el.linkAllowMn && el.linkAllowMn.checked);
     const fan = d.cardinality === "1:N" || d.multiplier > 1.0005;
     let tone = "var(--accent-blue)";
     let tag = `[${d.cardinality}]`;
     if (d.cardinality === "M:N") {
       tone = "var(--accent-red)";
-      tag = blocked ? "[M:N BLOCKED]" : "[M:N ALLOWED]";
+      tag = capExceeded ? "[M:N CAP EXCEEDED]" : blocked ? "[M:N BLOCKED]" : "[M:N ALLOWED]";
     } else if (fan) {
       tone = "var(--accent-yellow)";
       tag = `[${d.cardinality === "N:1" ? "N:1" : "1:N"} FAN-OUT]`;
     }
-    sText(svg, 6, gaugeY + 6, "ROW MULTIPLIER", { size: 10.5, bold: true });
-    sText(svg, 6, gaugeY + 24, `${d.multiplier.toFixed(2)}x ${tag}`, { size: 13, bold: true, fill: tone });
-    sText(svg, 6, gaugeY + 38, `${d.leftRows} → ${d.resultRows} rows`, {
-      size: 9.5,
-      fill: "var(--ink-muted)",
-    });
-    const gaugeX = barX;
-    const gaugeW = compact ? 300 : 230;
+    const gaugeX = 6;
+    const gaugeW = compact ? W - 22 : 396;
     const maxScale = Math.max(2, Math.ceil(d.multiplier * 1.15));
-    sRect(svg, gaugeX, gaugeY + 10, gaugeW, 12, { fill: "var(--surface)", stroke: "var(--ink)", sw: 1.5 });
+    const multStr = d.multiplier >= 1000 ? `${d.multiplier.toFixed(1)}x` : `${d.multiplier.toFixed(2)}x`;
+    sText(svg, gaugeX, gaugeY, "ROW MULTIPLIER", { size: 10.5, bold: true });
+    sText(
+      svg,
+      gaugeX + gaugeW,
+      gaugeY,
+      `${d.leftRows.toLocaleString()} → ${d.resultRows.toLocaleString()} rows`,
+      { anchor: "end", size: 9.5, fill: "var(--ink-muted)" }
+    );
+    sText(svg, gaugeX, gaugeY + 21, multStr, { size: 13, bold: true, fill: tone });
+    const pillX = gaugeX + Math.ceil(multStr.length * 8.6) + 8;
+    sPill(svg, pillX, gaugeY + 20, tag, tone, { size: 9.5 });
+
+    sRect(svg, gaugeX, gaugeY + 32, gaugeW, 12, { fill: "var(--surface)", stroke: "var(--ink)", sw: 1.5 });
     const fillW = Math.min(gaugeW, (d.multiplier / maxScale) * gaugeW);
-    sRect(svg, gaugeX, gaugeY + 10, fillW, 12, { fill: tone, stroke: tone });
+    sRect(svg, gaugeX, gaugeY + 32, fillW, 12, { fill: tone, stroke: tone });
     const oneX = gaugeX + (1 / maxScale) * gaugeW;
-    sLine(svg, oneX, gaugeY + 5, oneX, gaugeY + 27, { stroke: "var(--ink)", sw: 2, dash: "3 2" });
-    sText(svg, oneX, gaugeY + 38, "1.00x", { anchor: "middle", size: 9, fill: "var(--ink)" });
-    sText(svg, gaugeX + gaugeW, gaugeY + 38, `${maxScale}x`, { anchor: "end", size: 9, fill: "var(--ink-muted)" });
+    sLine(svg, oneX, gaugeY + 28, oneX, gaugeY + 48, { stroke: "var(--ink)", sw: 2, dash: "3 2" });
+    const oneLabelX = Math.max(gaugeX + 18, Math.min(gaugeX + gaugeW - 52, oneX));
+    if (oneLabelX - gaugeX >= 36) {
+      sText(svg, gaugeX, gaugeY + 60, "0x", { anchor: "start", size: 9, fill: "var(--ink-muted)" });
+    }
+    sText(svg, oneLabelX, gaugeY + 60, "1.00x", { anchor: "middle", size: 9, fill: "var(--ink)" });
+    sText(svg, gaugeX + gaugeW, gaugeY + 60, `${maxScale}x`, { anchor: "end", size: 9, fill: "var(--ink-muted)" });
 
     if (bucketsPresent) {
       const defs = [
@@ -4713,16 +4725,16 @@
         ["3_5", "3-5x", "yellow"],
         ["6_plus", "6+x", "yellow"],
       ];
-      const bx0 = 450;
+      const bx0 = 446;
       const bw = 40;
-      const chartH = 48;
+      const chartH = 42;
       const maxB = Math.max(1, ...defs.map(([k]) => numOr(d.buckets[k])));
-      sText(svg, bx0 - 6, gaugeY - 8, "LEFT ROWS BY MATCH COUNT", { size: 9.5, bold: true });
+      sText(svg, bx0, gaugeY, "LEFT ROWS BY MATCH COUNT", { size: 9.5, bold: true });
       defs.forEach(([key, label, tone2], i) => {
         const val = numOr(d.buckets[key]);
         const h = (val / maxB) * chartH;
         const x = bx0 + i * (bw + 10);
-        const base = gaugeY + 14 + chartH;
+        const base = gaugeY + 22 + chartH;
         const color = tone2 === "blue" ? "var(--accent-blue)" : "var(--accent-yellow)";
         sRect(svg, x, base - h, bw, h, {
           fill: tone2 === "none" ? "var(--surface)" : tone2 === "blue" ? color : "var(--accent-yellow-fill)",
@@ -4736,7 +4748,7 @@
     }
 
     if (breakdownPresent) {
-      const by = gaugeY + 92;
+      const by = gaugeY + 98;
       sText(svg, 6, by, "KEY MATCH MODE (matched left rows)", { size: 10.5, bold: true });
       const modes = [
         ["exact", "Exact", "circle-solid"],
