@@ -12,6 +12,7 @@ import mimetypes
 import threading
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -185,12 +186,243 @@ def _is_finite_number(val: Any) -> bool:
     return False
 
 
+def _try_parse_finite_float(val: Any) -> float | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, (int, float)):
+        fval = float(val)
+        return fval if math.isfinite(fval) else None
+    if isinstance(val, str):
+        text = val.strip()
+        if not text:
+            return None
+        try:
+            fval = float(text)
+        except ValueError:
+            return None
+        return fval if math.isfinite(fval) else None
+    return None
+
+
+def _average_ranks(arr: np.ndarray) -> np.ndarray:
+    """Compute 1-based average ranks with exact tie handling."""
+    n = arr.size
+    order = np.argsort(arr, kind="mergesort")
+    sorted_arr = arr[order]
+    ranks = np.empty(n, dtype=np.float64)
+    i = 0
+    while i < n:
+        j = i + 1
+        while j < n and sorted_arr[j] == sorted_arr[i]:
+            j += 1
+        avg_rank = 0.5 * (i + j - 1) + 1.0
+        ranks[order[i:j]] = avg_rank
+        i = j
+    return ranks
+
+
+def _spearman_rho(arr_x: np.ndarray, arr_y: np.ndarray) -> float | None:
+    """Compute tie-adjusted Spearman rank correlation without scipy."""
+    if arr_x.size < 3:
+        return None
+    rx = _average_ranks(arr_x)
+    ry = _average_ranks(arr_y)
+    std_rx = float(np.std(rx, ddof=0))
+    std_ry = float(np.std(ry, ddof=0))
+    if std_rx <= 0.0 or std_ry <= 0.0:
+        return None
+    dx = rx - float(np.mean(rx))
+    dy = ry - float(np.mean(ry))
+    cov = float(np.mean(dx * dy))
+    rho = cov / (std_rx * std_ry)
+    return round(max(-1.0, min(1.0, rho)), 4)
+
+
+def _natural_group_sort_key(label: str) -> tuple[int, float, str]:
+    try:
+        num = float(label)
+        if math.isfinite(num):
+            return (0, num, label)
+    except ValueError:
+        pass
+    return (1, 0.0, label.lower())
+
+
+def _is_discrete_groupable_attr(attr: AttributeProfile) -> bool:
+    if bool(getattr(attr, "is_discrete_groupable", False)):
+        return True
+    if attr.role == "dimension" or attr.logical_type == "boolean":
+        return attr.n_distinct >= 2
+    return (
+        attr.logical_type == "integer"
+        and 2 <= attr.n_distinct <= 15
+        and attr.n_non_null > attr.n_distinct
+    )
+
+
+def _is_temporal_axis_attr(attr: AttributeProfile) -> bool:
+    if bool(getattr(attr, "is_temporal_axis", False)):
+        return True
+    if attr.role == "temporal" or attr.logical_type == "temporal":
+        return True
+    return (
+        attr.logical_type == "integer"
+        and attr.column_name.lower() in ("year", "yr")
+        and attr.numeric_summary is not None
+        and 1800.0 <= attr.numeric_summary.min
+        and attr.numeric_summary.max <= 2200.0
+    )
+
+
+def _parse_temporal_point(val: Any, logical_type: str) -> tuple[float, str] | None:
+    if val is None or isinstance(val, bool):
+        return None
+    if logical_type in ("integer", "float") or isinstance(val, (int, float)):
+        fval = _try_parse_finite_float(val)
+        if fval is None:
+            return None
+        label = str(int(fval)) if fval.is_integer() else str(round(fval, 4))
+        return (fval, label)
+    text = str(val).strip()
+    if not text:
+        return None
+    iso_candidate = text.replace("Z", "+00:00") if text.endswith("Z") else text
+    try:
+        dt = datetime.fromisoformat(iso_candidate)
+        return (dt.timestamp(), text)
+    except ValueError:
+        return None
+
+
+def _all_descriptor_attributes(descriptor: OrganizedViewDescriptor) -> list[AttributeProfile]:
+    return [
+        *descriptor.identifiers,
+        *descriptor.dimensions,
+        *descriptor.measures,
+        *descriptor.temporals,
+        *descriptor.metadata_attributes,
+    ]
+
+
+def _stride_sample_rows(
+    rows: Sequence[dict[str, Any]],
+    limit: int,
+    offset: int = 0,
+) -> tuple[list[dict[str, Any]], bool]:
+    """Return all rows when <= limit, or a deterministic evenly strided sample."""
+    n = len(rows)
+    if offset > 0:
+        sliced = list(rows[offset : offset + limit])
+        return sliced, len(sliced) < n
+    if n <= limit:
+        return list(rows), False
+    if limit <= 1:
+        return [rows[0]], True
+    seen: set[int] = set()
+    sampled: list[dict[str, Any]] = []
+    for i in range(limit):
+        idx = round(i * (n - 1) / (limit - 1))
+        if idx not in seen:
+            seen.add(idx)
+            sampled.append(rows[idx])
+    return sampled, True
+
+
+def compute_attribute_histograms(
+    descriptor: OrganizedViewDescriptor,
+    rows: Sequence[Mapping[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """Compute exact full-dataset histogram bins for numeric and censored-numeric attributes."""
+    histograms: dict[str, dict[str, Any]] = {}
+    for attr in _all_descriptor_attributes(descriptor):
+        censored_summary = getattr(attr, "censored_numeric_summary", None)
+        summary = attr.numeric_summary or censored_summary
+        is_censored = attr.numeric_summary is None and censored_summary is not None
+        if summary is None:
+            # Fallback for mixed TEXT columns with coercion warnings before fabric merge.
+            if not (attr.sqlite_type == "TEXT" and attr.coercion_warnings):
+                continue
+            parsed_vals: list[float] = []
+            non_null_count = 0
+            for row in rows:
+                raw = row.get(attr.column_name)
+                if raw is None:
+                    continue
+                non_null_count += 1
+                fv = _try_parse_finite_float(raw)
+                if fv is not None:
+                    parsed_vals.append(fv)
+            if (
+                len(parsed_vals) < 2
+                or non_null_count == 0
+                or len(parsed_vals) / non_null_count < 0.5
+            ):
+                continue
+            vals = parsed_vals
+            n_censored = non_null_count - len(parsed_vals)
+            is_censored = True
+        else:
+            vals = []
+            n_censored = int(getattr(attr, "n_censored", 0))
+            for row in rows:
+                raw = row.get(attr.column_name)
+                if is_censored:
+                    fv = _try_parse_finite_float(raw)
+                    if fv is not None:
+                        vals.append(fv)
+                elif _is_finite_number(raw):
+                    vals.append(float(raw))
+
+        if not vals:
+            continue
+
+        arr = np.asarray(vals, dtype=np.float64)
+        min_v = float(np.min(arr))
+        max_v = float(np.max(arr))
+        median_v = float(np.median(arr))
+        mean_v = float(np.mean(arr))
+        stddev_v = float(np.std(arr, ddof=1)) if arr.size >= 2 else 0.0
+        p25_v = float(np.percentile(arr, 25))
+        p75_v = float(np.percentile(arr, 75))
+
+        if min_v == max_v:
+            bins = [{"start": min_v, "end": max_v, "count": int(arr.size)}]
+        else:
+            n_bins = min(12, max(4, math.ceil(math.sqrt(arr.size))))
+            counts, edges = np.histogram(arr, bins=n_bins, range=(min_v, max_v))
+            bins = [
+                {
+                    "start": round(float(edges[i]), 6),
+                    "end": round(float(edges[i + 1]), 6),
+                    "count": int(counts[i]),
+                }
+                for i in range(len(counts))
+            ]
+
+        histograms[attr.column_name] = {
+            "min": round(min_v, 6),
+            "max": round(max_v, 6),
+            "median": round(median_v, 6),
+            "mean": round(mean_v, 6),
+            "stddev": round(stddev_v, 6),
+            "p25": round(p25_v, 6),
+            "p75": round(p75_v, 6),
+            "n_valid": int(arr.size),
+            "n_censored": n_censored,
+            "is_censored": is_censored,
+            "bins": bins,
+        }
+
+    return histograms
+
+
 def compute_visibility_associations(
     descriptor: OrganizedViewDescriptor,
     rows: Sequence[Mapping[str, Any]],
 ) -> dict[str, list[dict[str, Any]]]:
-    """Compute ranked pairwise numeric and grouped category-by-measure associations."""
-    measures = list(descriptor.measures)[:12]
+    """Compute full-dataset ranked numeric, grouped, temporal, and categorical associations."""
+    all_attrs = _all_descriptor_attributes(descriptor)
+    measures = list(descriptor.measures)[:24]
     numeric_associations: list[dict[str, Any]] = []
 
     for i in range(len(measures)):
@@ -217,6 +449,7 @@ def compute_visibility_associations(
             std_y = float(np.std(arr_y, ddof=0))
 
             r_val: float | None = None
+            rho_val: float | None = None
             slope: float | None = None
             intercept: float | None = None
             fit_available = False
@@ -229,9 +462,23 @@ def compute_visibility_associations(
                 cov_xy = float(np.mean(dx * dy))
                 r_raw = cov_xy / (std_x * std_y)
                 r_val = round(max(-1.0, min(1.0, r_raw)), 4)
+                rho_val = _spearman_rho(arr_x, arr_y)
                 slope = round(cov_xy / var_x, 6)
                 intercept = round(mean_y - (cov_xy / var_x) * mean_x, 6)
                 fit_available = True
+
+            x_min = float(np.min(arr_x))
+            x_max = float(np.max(arr_x))
+            y_min = float(np.min(arr_y))
+            y_max = float(np.max(arr_y))
+            pos_x = arr_x[arr_x > 0.0]
+            pos_y = arr_y[arr_y > 0.0]
+            x_log_rec = bool(
+                pos_x.size >= 3 and (float(np.max(pos_x)) / float(np.min(pos_x))) > 50.0
+            )
+            y_log_rec = bool(
+                pos_y.size >= 3 and (float(np.max(pos_y)) / float(np.min(pos_y))) > 50.0
+            )
 
             numeric_associations.append(
                 {
@@ -245,40 +492,60 @@ def compute_visibility_associations(
                     "n_excluded_null": n_excluded_null,
                     "fit_available": fit_available,
                     "r": r_val,
+                    "spearman_rho": rho_val,
                     "slope": slope,
                     "intercept": intercept,
-                    "x_min": float(np.min(arr_x)),
-                    "x_max": float(np.max(arr_x)),
-                    "y_min": float(np.min(arr_y)),
-                    "y_max": float(np.max(arr_y)),
+                    "x_min": x_min,
+                    "x_max": x_max,
+                    "y_min": y_min,
+                    "y_max": y_max,
+                    "x_log_recommended": x_log_rec,
+                    "y_log_recommended": y_log_rec,
                 }
             )
+
+    def _assoc_strength(item: dict[str, Any]) -> float:
+        r_abs = abs(item["r"]) if item["r"] is not None else -1.0
+        rho_abs = abs(item["spearman_rho"]) if item["spearman_rho"] is not None else -1.0
+        return max(r_abs, rho_abs)
 
     numeric_associations.sort(
         key=lambda item: (
             0 if item["fit_available"] else 1,
-            -(abs(item["r"]) if item["r"] is not None else -1.0),
+            -_assoc_strength(item),
             item["x_col"],
             item["y_col"],
         )
     )
     numeric_associations = numeric_associations[:24]
 
-    # Candidate grouping attributes: dimensions first, then low-cardinality identifiers/metadata.
-    group_candidates: list[AttributeProfile] = [
-        attr for attr in descriptor.dimensions if 2 <= attr.n_distinct <= 12
-    ]
+    # Candidate grouping attributes: dimensions + discrete-groupable integers (e.g. quality 3..8),
+    # without truncating high-cardinality dimensions (e.g. country).
+    group_candidates: list[AttributeProfile] = []
+    seen_group_cols: set[str] = set()
+    for attr in descriptor.dimensions:
+        if attr.n_distinct >= 2 and attr.column_name not in seen_group_cols:
+            seen_group_cols.add(attr.column_name)
+            group_candidates.append(attr)
+    for attr in all_attrs:
+        if attr.column_name in seen_group_cols:
+            continue
+        if _is_discrete_groupable_attr(attr) and attr.n_distinct >= 2:
+            seen_group_cols.add(attr.column_name)
+            group_candidates.append(attr)
     if not group_candidates:
-        group_candidates = [
-            attr
-            for attr in (*descriptor.identifiers, *descriptor.metadata_attributes)
-            if 2 <= attr.n_distinct <= 12
-        ]
-    group_candidates = group_candidates[:8]
+        for attr in (*descriptor.identifiers, *descriptor.metadata_attributes):
+            if 2 <= attr.n_distinct <= 15 and attr.column_name not in seen_group_cols:
+                seen_group_cols.add(attr.column_name)
+                group_candidates.append(attr)
+    group_candidates = group_candidates[:12]
 
+    max_shown_groups = 10
     grouped_associations: list[dict[str, Any]] = []
     for dim in group_candidates:
         for meas in measures:
+            if dim.column_name == meas.column_name:
+                continue
             buckets: dict[str, list[float]] = {}
             all_valid: list[float] = []
             for row in rows:
@@ -298,14 +565,15 @@ def compute_visibility_associations(
             grand_mean = float(np.mean(overall_arr))
             ss_total = float(np.sum((overall_arr - grand_mean) ** 2))
             ss_between = 0.0
-            groups_summary: list[dict[str, Any]] = []
 
-            for g_name in sorted(buckets):
-                arr = np.asarray(buckets[g_name], dtype=np.float64)
+            # Compute exact eta_squared over ALL groups, then keep top 10 by count when K > 10.
+            all_group_stats: list[dict[str, Any]] = []
+            for g_name, g_vals in buckets.items():
+                arr = np.asarray(g_vals, dtype=np.float64)
                 g_mean = float(np.mean(arr))
                 ss_between += arr.size * ((g_mean - grand_mean) ** 2)
                 sd_val = float(np.std(arr, ddof=1)) if arr.size >= 2 else 0.0
-                groups_summary.append(
+                all_group_stats.append(
                     {
                         "group": g_name,
                         "n": int(arr.size),
@@ -318,6 +586,17 @@ def compute_visibility_associations(
                     }
                 )
 
+            total_groups = len(all_group_stats)
+            groups_truncated = total_groups > max_shown_groups
+            if groups_truncated:
+                all_group_stats.sort(
+                    key=lambda item: (-item["n"], _natural_group_sort_key(item["group"]))
+                )
+                groups_summary = all_group_stats[:max_shown_groups]
+            else:
+                all_group_stats.sort(key=lambda item: _natural_group_sort_key(item["group"]))
+                groups_summary = all_group_stats
+
             eta_sq = round(ss_between / ss_total, 4) if ss_total > 0.0 else 0.0
             grouped_associations.append(
                 {
@@ -329,6 +608,8 @@ def compute_visibility_associations(
                     "n_valid": len(all_valid),
                     "n_excluded_null": len(rows) - len(all_valid),
                     "n_groups": len(groups_summary),
+                    "total_groups": total_groups,
+                    "groups_truncated": groups_truncated,
                     "eta_squared": eta_sq,
                     "groups": groups_summary,
                 }
@@ -339,9 +620,175 @@ def compute_visibility_associations(
     )
     grouped_associations = grouped_associations[:24]
 
+    # Temporal / Trend associations over ordered temporal/year axes.
+    temporal_candidates: list[AttributeProfile] = []
+    seen_temp_cols: set[str] = set()
+    for attr in (*descriptor.temporals, *all_attrs):
+        if attr.column_name in seen_temp_cols:
+            continue
+        if _is_temporal_axis_attr(attr) and attr.n_distinct >= 2:
+            seen_temp_cols.add(attr.column_name)
+            temporal_candidates.append(attr)
+    temporal_candidates = temporal_candidates[:4]
+
+    temporal_associations: list[dict[str, Any]] = []
+    for t_attr in temporal_candidates:
+        for meas in measures:
+            if t_attr.column_name == meas.column_name:
+                continue
+            time_buckets: dict[float, tuple[str, list[float]]] = {}
+            t_xs: list[float] = []
+            t_ys: list[float] = []
+            for row in rows:
+                parsed_t = _parse_temporal_point(row.get(t_attr.column_name), t_attr.logical_type)
+                m_raw = row.get(meas.column_name)
+                if parsed_t is None or not _is_finite_number(m_raw):
+                    continue
+                x_num, x_label = parsed_t
+                y_val = float(m_raw)
+                t_xs.append(x_num)
+                t_ys.append(y_val)
+                if x_num not in time_buckets:
+                    time_buckets[x_num] = (x_label, [])
+                time_buckets[x_num][1].append(y_val)
+
+            if len(time_buckets) < 2 or len(t_xs) < 2:
+                continue
+
+            arr_tx = np.asarray(t_xs, dtype=np.float64)
+            arr_ty = np.asarray(t_ys, dtype=np.float64)
+            trend_rho = _spearman_rho(arr_tx, arr_ty)
+            points_summary: list[dict[str, Any]] = []
+            for x_num in sorted(time_buckets):
+                x_label, bucket_vals = time_buckets[x_num]
+                b_arr = np.asarray(bucket_vals, dtype=np.float64)
+                sd_val = float(np.std(b_arr, ddof=1)) if b_arr.size >= 2 else 0.0
+                points_summary.append(
+                    {
+                        "x": x_num,
+                        "x_label": x_label,
+                        "n": int(b_arr.size),
+                        "mean": round(float(np.mean(b_arr)), 4),
+                        "median": round(float(np.median(b_arr)), 4),
+                        "sd": round(sd_val, 4),
+                    }
+                )
+
+            temporal_associations.append(
+                {
+                    "time_col": t_attr.column_name,
+                    "time_label": t_attr.original_name,
+                    "time_logical_type": t_attr.logical_type,
+                    "measure_col": meas.column_name,
+                    "measure_label": meas.original_name,
+                    "measure_unit": meas.unit_hint.normalized_unit,
+                    "n_valid": len(t_xs),
+                    "n_excluded_null": len(rows) - len(t_xs),
+                    "n_timepoints": len(points_summary),
+                    "trend_rho": trend_rho,
+                    "points": points_summary,
+                }
+            )
+
+    temporal_associations.sort(
+        key=lambda item: (
+            -(abs(item["trend_rho"]) if item["trend_rho"] is not None else -1.0),
+            item["time_col"],
+            item["measure_col"],
+        )
+    )
+    temporal_associations = temporal_associations[:16]
+
+    # Categorical x Categorical contingency associations (with Cramer's V).
+    cat_candidates = [a for a in group_candidates if a.n_distinct >= 2][:10]
+    categorical_associations: list[dict[str, Any]] = []
+    for i in range(len(cat_candidates)):
+        a_attr = cat_candidates[i]
+        for j in range(i + 1, len(cat_candidates)):
+            b_attr = cat_candidates[j]
+            pair_counts: dict[tuple[str, str], int] = {}
+            row_totals_all: dict[str, int] = {}
+            col_totals_all: dict[str, int] = {}
+            n_valid = 0
+            for row in rows:
+                va = row.get(a_attr.column_name)
+                vb = row.get(b_attr.column_name)
+                if va is None or vb is None:
+                    continue
+                sa = str(va)
+                sb = str(vb)
+                n_valid += 1
+                pair_counts[(sa, sb)] = pair_counts.get((sa, sb), 0) + 1
+                row_totals_all[sa] = row_totals_all.get(sa, 0) + 1
+                col_totals_all[sb] = col_totals_all.get(sb, 0) + 1
+
+            if n_valid == 0 or len(row_totals_all) < 2 or len(col_totals_all) < 2:
+                continue
+
+            # Compute exact chi-squared & Cramer's V across full contingency table.
+            chi2 = 0.0
+            for rk, r_tot in row_totals_all.items():
+                for ck, c_tot in col_totals_all.items():
+                    expected = (r_tot * c_tot) / n_valid
+                    if expected > 0.0:
+                        obs = pair_counts.get((rk, ck), 0)
+                        chi2 += ((obs - expected) ** 2) / expected
+            min_dim = min(len(row_totals_all) - 1, len(col_totals_all) - 1)
+            cramers_v = (
+                round(min(1.0, math.sqrt(chi2 / (n_valid * min_dim))), 4) if min_dim > 0 else 0.0
+            )
+
+            top_rows = [
+                k
+                for k, _ in sorted(
+                    row_totals_all.items(),
+                    key=lambda kv: (-kv[1], _natural_group_sort_key(kv[0])),
+                )[:8]
+            ]
+            top_cols = [
+                k
+                for k, _ in sorted(
+                    col_totals_all.items(),
+                    key=lambda kv: (-kv[1], _natural_group_sort_key(kv[0])),
+                )[:6]
+            ]
+            matrix = [
+                {
+                    "row": rk,
+                    "total": row_totals_all[rk],
+                    "counts": {ck: pair_counts.get((rk, ck), 0) for ck in top_cols},
+                }
+                for rk in top_rows
+            ]
+
+            categorical_associations.append(
+                {
+                    "row_col": a_attr.column_name,
+                    "row_label": a_attr.original_name,
+                    "col_col": b_attr.column_name,
+                    "col_label": b_attr.original_name,
+                    "n_valid": n_valid,
+                    "n_excluded_null": len(rows) - n_valid,
+                    "cramers_v": cramers_v,
+                    "total_row_groups": len(row_totals_all),
+                    "total_col_groups": len(col_totals_all),
+                    "rows_truncated": len(row_totals_all) > len(top_rows),
+                    "cols_truncated": len(col_totals_all) > len(top_cols),
+                    "col_keys": top_cols,
+                    "matrix": matrix,
+                }
+            )
+
+    categorical_associations.sort(
+        key=lambda item: (-item["cramers_v"], item["row_col"], item["col_col"])
+    )
+    categorical_associations = categorical_associations[:16]
+
     return {
         "numeric_associations": numeric_associations,
         "grouped_associations": grouped_associations,
+        "temporal_associations": temporal_associations,
+        "categorical_associations": categorical_associations,
     }
 
 
@@ -556,7 +1003,12 @@ class LabBoardMiddleware:
 
         fields, parts = parse_multipart_form_data(content_type, body)
         all_sheets_vals = fields.get("all_sheets", [])
-        all_sheets = any(v.strip().lower() in ("1", "true", "yes", "on") for v in all_sheets_vals)
+        if all_sheets_vals:
+            all_sheets = any(
+                v.strip().lower() in ("1", "true", "yes", "on") for v in all_sheets_vals
+            )
+        else:
+            all_sheets = True
         fmt_vals = fields.get("format_override", [])
         raw_fmt = fmt_vals[0].strip().lower() if fmt_vals else ""
         format_override: SourceFormat | None = None
@@ -693,21 +1145,29 @@ class LabBoardMiddleware:
                     target_id = parts[2]
                     action = parts[3]
                     if action == "visibility":
-                        limit = min(max(int(query.get("limit", ["1000"])[0]), 1), 10_000)
+                        limit = min(max(int(query.get("limit", ["1500"])[0]), 1), 10_000)
                         offset = max(int(query.get("offset", ["0"])[0]), 0)
                         with self._lock:
                             descriptor = self._workspace.describe_for_dashboard(target_id)
-                            rows = self._workspace.query_rows(target_id, limit=limit, offset=offset)
-                        assoc = compute_visibility_associations(descriptor, rows)
+                            all_rows = self._workspace.query_rows(target_id, limit=None, offset=0)
+                        assoc = compute_visibility_associations(descriptor, all_rows)
+                        histograms = compute_attribute_histograms(descriptor, all_rows)
+                        sampled_rows, rows_sampled = _stride_sample_rows(
+                            all_rows, limit, offset=offset
+                        )
                         return _json_response(
                             200,
                             {
                                 "descriptor": descriptor.model_dump(),
-                                "rows": rows,
+                                "rows": sampled_rows,
                                 "total_rows": descriptor.row_count,
-                                "returned_rows": len(rows),
+                                "returned_rows": len(sampled_rows),
+                                "rows_sampled": rows_sampled,
                                 "numeric_associations": assoc["numeric_associations"],
                                 "grouped_associations": assoc["grouped_associations"],
+                                "temporal_associations": assoc["temporal_associations"],
+                                "categorical_associations": assoc["categorical_associations"],
+                                "histograms": histograms,
                             },
                         )
                     if action == "rows":
