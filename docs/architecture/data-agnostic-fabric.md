@@ -71,8 +71,11 @@ flowchart TB
 | `models.py` | Shared | Frozen Pydantic v2 models for profiles, datasets, alignment/link specs, suggestions, diagnostics, and `OrganizedViewDescriptor`. |
 | `ingest.py` | Layer 1 | Format-specific ingestion (`CSV`, `TSV`, `XLSX`, `JSON`/`JSONL`), BIDS sidecar loading, header unit hint extraction, and cell-safety rules. |
 | `catalog.py` | Layer 2 | `FabricCatalog` SQLite lifecycle, `quote_ident`, immutable `raw__*` materialization, NumPy profiling, `DashboardRole` assignment, and view registration. |
-| `organize.py` | Layer 3 | Advisory suggestion functions (`suggest_attribute_alignments`, `suggest_entity_links`), non-destructive SQL views (`create_aligned_view`, `preview_entity_link`, `create_linked_view`), and `describe_for_dashboard`. |
-| `workspace.py` | Layer 3 | Ergonomic `FabricWorkspace` facade (`add_dataset`, `create_aligned_view`, `create_linked_view`, `describe_for_dashboard`, `query_rows`). |
+| `organize.py` | Layer 3 | Advisory suggestions (`suggest_attribute_alignments`, `suggest_entity_links`), alignment/link planners (`plan_alignment` with `schema_matrix`, `plan_entity_link`), `compute_entity_overlap_upset`, non-destructive SQL views (`create_aligned_view`, `preview_entity_link`, `create_linked_view`), and `describe_for_dashboard`. |
+| `workspace.py` | Layer 3 | Ergonomic `FabricWorkspace` facade (`add_dataset`, `create_aligned_view`, `create_linked_view`, `compute_entity_overlap_upset`, `describe_for_dashboard`, `query_rows`). |
+| `visibility_engine.py` | Visibility | Vectorized NumPy analytics core (pairwise Pearson `r`, tie-adjusted Spearman `ρ`, OLS slopes, grouped `η²`, histograms) used by local visibility endpoints. |
+| `visibility_api.py` | Visibility | Target visibility payload builder combining vectorized associations with `alignment_diagnostics` (per-source trends, Simpson's paradox, scale-shift checks, `schema_matrix`) and `linkage_diagnostics` (cross-link tagging, fan-out-collapsed attrition checks). |
+| `server.py` | Visibility | Zero-dependency stdlib `ThreadingHTTPServer` (`127.0.0.1`), multipart upload handler, cached workspace snapshots, and static GUI asset serving. |
 
 ---
 
@@ -159,8 +162,9 @@ Layer 3 lets researchers organize multiple heterogeneous datasets into unified, 
 
 Before building views, the fabric can inspect the catalog and propose ranked candidates:
 
-- **Vertical Alignment Suggestions (`suggest_attribute_alignments` -> `AlignmentCandidateSuggestion`) & Transitive Planner (`plan_alignment` / `auto_align_datasets`):** Compares attributes across 2..N datasets by normalized name similarity, logical type compatibility, and unit compatibility. `plan_alignment` transitively clusters compatible concepts (`<= 1` column per dataset per concept), separates `unit_conflicts` explicitly, and allocates a non-colliding `view_id`.
+- **Vertical Alignment Suggestions (`suggest_attribute_alignments` -> `AlignmentCandidateSuggestion`) & Transitive Planner (`plan_alignment` / `auto_align_datasets`):** Compares attributes across 2..N datasets by normalized name similarity, logical type compatibility, and unit compatibility. `plan_alignment` transitively clusters compatible concepts (`<= 1` column per dataset per concept), separates `unit_conflicts` explicitly, returns a per-concept × per-dataset `schema_matrix` (presence, coverage ratio, SQLite type, unit, `<LOD` count, conflict/promotion/exclusive flags without converting units), and allocates a non-colliding `view_id`.
 - **Horizontal Entity Link Suggestions (`suggest_entity_links` -> `LinkCandidateSuggestion`) & Auto-Preconditioned Planner (`plan_entity_link` / `create_auto_linked_view`):** Compares identifier and foreign-key columns across datasets or views using exact, normalized (`trim`/`lower`), and safe canonical-ID-core overlap (e.g., `"SUB-0042"` ↔ `"0042"` in pure SQLite without mutating raw values), automatically upgrades `1:N`/`M:N` single keys to 2-column composite keys when that resolves fan-out, and allocates a non-colliding `view_id`.
+- **Cross-Dataset Entity Overlap UpSet (`compute_entity_overlap_upset`):** Partitions the union of primary entity keys across cataloged datasets into mutually exclusive cohort intersections using the strongest collision-free `match_mode` (`canonical` → `normalized` → `exact`), reporting exact `distinct_entities`, `total_union_entities`, and `sample_entities` without silently merging colliding IDs.
 
 Suggestions are strictly read-only recommendations. No alignment or join activates until the researcher supplies an explicit spec.
 
@@ -219,10 +223,12 @@ EntityLinkSpec(
 2. **Explicit Key Normalization (`normalize_keys`):** Normalization (`LOWER(TRIM(CAST(... AS TEXT)))`) is opt-in and explicitly recorded in the spec without mutating raw key values.
 3. **Full `LinkDiagnostics` & `M:N` Fan-Out Guard:** Every link computes exact pre-materialization diagnostics:
    - `cardinality`: `"1:1"`, `"N:1"`, `"1:N"`, `"M:N"`, or `"empty"`.
-   - Row and key accounting: `left_rows`, `right_rows`, `result_rows`, `left_matched_rows`, `left_unmatched_rows`, `left_coverage_ratio`, `right_distinct_keys`, `right_matched_keys`, `right_unmatched_keys`.
+   - Row and key accounting: `left_rows`, `right_rows`, `result_rows`, `left_matched_rows`, `left_unmatched_rows`, `left_null_key_rows`, `left_non_null_unmatched_rows`, `right_null_key_rows`, `left_coverage_ratio`, `right_distinct_keys`, `right_matched_keys`, `right_unmatched_keys`, and `row_multiplier`.
+   - Match-tier and fan-out distributions: `key_match_breakdown` (`exact`, `normalized`, `canonical` counts summing to `left_matched_rows`) and `multiplicity_buckets` (`0`, `1`, `2`, `3_5`, `6_plus` right matches per left row).
    - Sample unmatched keys (`sample_unmatched_left_keys`, `sample_unmatched_right_keys`) for rapid troubleshooting.
    - `fan_out_detected`: `True` whenever `result_rows > left_rows` (`1:N` or `M:N`).
    - **Hard `M:N` Block:** If `cardinality == "M:N"` and `allow_many_to_many=False`, LabBoard refuses to materialize the view and raises `LinkIntegrityError(message, diagnostics=...)`, preventing accidental row multiplication that would distort downstream sample sizes (`N`) and statistics.
+   - **Downstream Visibility Diagnostics (`visibility_api.py`):** Aligned views expose `alignment_diagnostics` (per-source `source_trends`, `simpson_paradox` reversal/confounding flags, and `>= 10×` cross-source scale-shift warnings without unit conversion). Linked views expose `linkage_diagnostics` (origin-side `is_cross_link` association tags and `attrition_checks` comparing matched vs. unmatched left-row distributions after collapsing `1:N` fan-out).
 
 ### 5.4 Uniform Dashboard-Readiness Contract (`OrganizedViewDescriptor`)
 

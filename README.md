@@ -3,7 +3,7 @@
 **Local-first, data-agnostic ingestion, organization, and visibility for heterogeneous scientific datasets.**
 
 LabBoard bridges heterogeneous laboratory exports (`CSV`, `TSV`, `XLSX`/`XLSM`, `JSON`/`JSONL`, gzipped streams `.gz`, and BIDS-style JSON sidecars) and repeatable visibility dashboards without silent data mutations or cloud data egress.
-Its core Python package, **`labboard_fabric`**, stores raw exports immutably in SQLite, profiles every attribute with NumPy, suggests candidate relationships, builds researcher-approved non-destructive SQL views, and ships a zero-dependency monochrome **Terminal / Whiteboard GUI** for local inspection and site visibility graphs.
+Its core Python package, **`labboard_fabric`**, stores raw exports immutably in SQLite, profiles every attribute with NumPy, suggests candidate relationships, builds researcher-approved non-destructive SQL views, and ships a zero-dependency local **Whiteboard / Dark Visibility GUI** with a monochrome structural base, primary-color visual aids, and Align/Link graphical diagnostics.
 
 ---
 
@@ -60,9 +60,9 @@ Or run scripts and examples directly with `PYTHONPATH=src` without installing.
 
 ---
 
-## Local Visibility GUI (Whiteboard / Terminal)
+## Local Visibility GUI (Whiteboard / Dark)
 
-Launch the zero-dependency local HTTP middleware and black-and-white visibility whiteboard directly from the repository root:
+Launch the zero-dependency local HTTP middleware and visibility whiteboard directly from the repository root:
 
 ```bash
 # Run directly without installing (preloads synthetic multi-site demo study)
@@ -76,10 +76,10 @@ PYTHONPATH=src python3 -m labboard_fabric --db local-data/study.sqlite
 ```
 
 Key capabilities:
-- **Multi-format drag-and-drop upload:** `.csv`, `.tsv`, `.tab`, `.xlsx`, `.xlsm`, `.json`, `.jsonl`, `.ndjson`, and `.gz` (with `64 MiB` upload cap and automatic BIDS `*_sidecar.json` pairing).
-- **Monochrome high-contrast UI:** `Whiteboard` (light), `Terminal` (dark), and `Auto` polarity modes with Forced Colors Mode support and zero external network egress (`connect-src 'self'`).
-- **Siloed site visibility graphs:** **[A] Pairwise Association Graph** (ranked Group/Site × Measure strip + `Mean ± SD` whisker and Measure × Measure scatter with distinct geometric markers `●`/`□`/`△`/`◇`), **[B] Attribute Distribution & 0 / NULL Integrity**, and **[C] Completeness & Cross-File Associations**.
-- **Interactive organization & audit tabs:** `[02] ATTRIBUTE SCHEMA`, `[03] ALIGN & LINK` (enforcing `UnitConflictError` and `M:N` `LinkIntegrityError` guards), and `[04] RAW ROWS`.
+- **Multi-format drag-and-drop upload with blocking progress modal:** `.csv`, `.tsv`, `.tab`, `.xlsx`, `.xlsm`, `.json`, `.jsonl`, `.ndjson`, and `.gz` (`64 MiB` upload cap, automatic BIDS stem + `*_sidecar.json` pairing, and a top-layer native `<dialog>` + `<progress>` modal that prevents mid-load interaction and skips intermediate suggestion recomputation).
+- **Monochrome structural base + primary-color visual aids:** Pure grayscale `--bw-*` structural chrome across **Whiteboard (Light)** and **Dark** themes (`prefers-color-scheme`, `light-dark()`, Forced Colors Mode, zero network egress `connect-src 'self'`), paired with color-plus-shape primary-color data tokens (`● □ △ ◇ + ×`, dashed patterns, and explicit text badges).
+- **Vectorized NumPy visibility engine (`66 ms` on `10,000 × 25`):** Computes full-dataset Pearson `r`, tie-adjusted Spearman `ρ`, OLS slopes, grouped `η²`, and histograms (`24×` faster than row-by-row Python loops) with cached `/api/workspace` suggestions (`1.2 ms`).
+- **Siloed visibility & Align/Link graphical diagnostics:** **[A] Pairwise Association Graph** (primary-color Group × Measure strip + `Mean ± SD`, Measure × Measure scatter with aligned per-source trends / `[SIMPSON !]` detection and linked `Cross-Link Only` filter), **[R] Relational Diagnostics** (SuperPlot source lanes, bipartite link match/fan-out bar, and fan-out-collapsed Attrition Bias inspector), **[B] Distribution & 0 / NULL Integrity**, **[C] Completeness & Cross-File Associations**, and **[03] ALIGN & LINK** (Entity Overlap UpSet Matrix, Schema Alignment Matrix, and Link Accounting preview enforcing `UnitConflictError` and `M:N` `LinkIntegrityError` guards).
 
 ---
 
@@ -179,7 +179,7 @@ with FabricWorkspace(":memory:") as ws:
 | :--- | :--- | :--- | :--- |
 | **Core Fabric** | Implemented | `labboard_fabric` (Layers 1–3) | Multi-format ingestion (`CSV`/`TSV`/`XLSX`/`XLSM`/`JSON`/`JSONL`/`.gz` + BIDS sidecars), SQLite + NumPy catalog, vertical alignments, horizontal entity links, and uniform `OrganizedViewDescriptor`. |
 | **Ingestion Perf & Hardening** | Implemented | `IngestionMetrics` & Benchmarks | `7.3×` faster `10k × 25` CSV ingestion, batched profiling (`54` queries), `ingest_bytes`, UTF-16/Windows-1252 fallback, 64-bit integer overflow guard, and atomic rollback. |
-| **Local Visibility GUI** | Implemented | Middleware & Monochrome UI | Zero-dependency stdlib HTTP middleware (`127.0.0.1`), multipart upload with auto sidecar pairing, black-and-white Whiteboard/Terminal UI, and siloed SVG site visibility graphs. |
+| **Local Visibility GUI** | Implemented | Middleware, Vectorized Analytics & UI | Zero-dependency stdlib HTTP middleware (`127.0.0.1`), vectorized NumPy `/visibility` (`66 ms` on `10k × 25`), blocking `<dialog>`/`<progress>` upload modal, monochrome Whiteboard/Dark chrome with primary-color visual aids, and Align/Link graphical diagnostics (UpSet, Schema Matrix, Bipartite Link, SuperPlot, Simpson's paradox, Attrition Bias). |
 | **M0** | Planned | Browser Feasibility | Offline run with zero network egress, DuckDB-Wasm ↔ Pyodide Arrow handoff, `allotropy` and export benchmarks. |
 | **M1** | Planned | Repeat Workflow | Two-click mapping preview, Home + Group Tabs, recipe save/replay, strict unit-conflict gating. |
 | **M2** | Planned | Expanded Ingestion | Tier 1 native ASM (`allotropy`), Tier 2 messy spreadsheet & 96/384-well matrix un-collapsing, Tier 3 replay contract. |
@@ -215,9 +215,11 @@ LabBoard/
 │       ├── exceptions.py                    # Domain-specific errors (UnitConflictError, LinkIntegrityError)
 │       ├── ingest.py                        # Multi-format, gzip, & BIDS sidecar ingestion
 │       ├── models.py                        # Pydantic v2 specs, profiles, metrics, & descriptors
-│       ├── organize.py                      # Alignment, entity linking, & dashboard descriptors
-│       ├── server.py                        # Local stdlib HTTP middleware & association analytics
-│       ├── static/                          # Monochrome Terminal/Whiteboard HTML, CSS, & JS
+│       ├── organize.py                      # Alignment, entity linking, UpSet overlap, & descriptors
+│       ├── server.py                        # Local stdlib HTTP middleware & cached workspace API
+│       ├── visibility_api.py                # Visibility payloads, alignment & linkage diagnostics
+│       ├── visibility_engine.py             # Vectorized NumPy correlation, OLS, eta², & histograms
+│       ├── static/                          # Whiteboard/Dark HTML, CSS, & JS with primary-color aids
 │       └── workspace.py                     # High-level FabricWorkspace facade
 ├── scripts/
 │   ├── benchmark_ingestion.py               # Repeatable ingestion benchmark CLI
