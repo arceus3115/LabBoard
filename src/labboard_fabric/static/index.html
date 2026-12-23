@@ -492,7 +492,10 @@
     <div class="loading-progress-row">
       <label id="loading-stage-label" for="loading-progress">Starting&hellip;</label>
       <progress id="loading-progress" max="100"></progress>
-      <span id="loading-percent" class="loading-percent">0%</span>
+      <div class="loading-footer">
+        <span id="loading-percent" class="loading-percent">0%</span>
+        <button type="button" id="btn-loading-cancel" class="btn-secondary btn-small">Cancel</button>
+      </div>
     </div>
   </dialog>
 </body>
