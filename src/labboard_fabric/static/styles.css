@@ -1,5 +1,7 @@
 /* LabBoard Monochrome Terminal / Whiteboard Design System
- * Pure black-and-white high-contrast tokens (zero chromatic blending).
+ * Structural chrome (--bw-*, --bg, --surface, --ink, --border...) stays pure monochrome (R == G == B).
+ * Primary-color visual aids (--accent-*, --series-*) are WCAG AA tokens used only inside charts,
+ * badges, and progress fills, always paired with geometric markers or line styles (never color alone).
  */
 
 :root {
@@ -105,6 +107,89 @@ html[data-theme="dark"] {
   scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
 }
 
+/* PRIMARY-COLOR VISUAL AID TOKENS (WCAG AA on --surface in both themes) */
+:root {
+  --accent-blue-light: #0052cc;
+  --accent-blue-dark: #4da3ff;
+  --accent-red-light: #c91c1c;
+  --accent-red-dark: #ff5c5c;
+  --accent-yellow-light: #b45309;
+  --accent-yellow-dark: #ffd43b;
+  --accent-yellow-fill-light: #eab308;
+  --accent-yellow-fill-dark: #ffd43b;
+  --series-4-light: #0f7b3e;
+  --series-4-dark: #3ddc84;
+  --series-5-light: #6d28d9;
+  --series-5-dark: #b794f4;
+  --series-6-light: #0e7490;
+  --series-6-dark: #22d3ee;
+
+  /* Default (Whiteboard Light) */
+  --accent-blue: var(--accent-blue-light);
+  --accent-red: var(--accent-red-light);
+  --accent-yellow: var(--accent-yellow-light);
+  --accent-yellow-fill: var(--accent-yellow-fill-light);
+  --series-1: var(--accent-blue-light);
+  --series-2: var(--accent-red-light);
+  --series-3: var(--accent-yellow-light);
+  --series-4: var(--series-4-light);
+  --series-5: var(--series-5-light);
+  --series-6: var(--series-6-light);
+
+  /* MANDATORY: Fallback for browsers without light-dark() support */
+  @media (prefers-color-scheme: dark) {
+    --accent-blue: var(--accent-blue-dark);
+    --accent-red: var(--accent-red-dark);
+    --accent-yellow: var(--accent-yellow-dark);
+    --accent-yellow-fill: var(--accent-yellow-fill-dark);
+    --series-1: var(--accent-blue-dark);
+    --series-2: var(--accent-red-dark);
+    --series-3: var(--accent-yellow-dark);
+    --series-4: var(--series-4-dark);
+    --series-5: var(--series-5-dark);
+    --series-6: var(--series-6-dark);
+  }
+
+  @supports (color: light-dark(white, black)) {
+    --accent-blue: light-dark(var(--accent-blue-light), var(--accent-blue-dark));
+    --accent-red: light-dark(var(--accent-red-light), var(--accent-red-dark));
+    --accent-yellow: light-dark(var(--accent-yellow-light), var(--accent-yellow-dark));
+    --accent-yellow-fill: light-dark(var(--accent-yellow-fill-light), var(--accent-yellow-fill-dark));
+    --series-1: light-dark(var(--accent-blue-light), var(--accent-blue-dark));
+    --series-2: light-dark(var(--accent-red-light), var(--accent-red-dark));
+    --series-3: light-dark(var(--accent-yellow-light), var(--accent-yellow-dark));
+    --series-4: light-dark(var(--series-4-light), var(--series-4-dark));
+    --series-5: light-dark(var(--series-5-light), var(--series-5-dark));
+    --series-6: light-dark(var(--series-6-light), var(--series-6-dark));
+  }
+}
+
+html[data-theme="light"] {
+  --accent-blue: var(--accent-blue-light);
+  --accent-red: var(--accent-red-light);
+  --accent-yellow: var(--accent-yellow-light);
+  --accent-yellow-fill: var(--accent-yellow-fill-light);
+  --series-1: var(--accent-blue-light);
+  --series-2: var(--accent-red-light);
+  --series-3: var(--accent-yellow-light);
+  --series-4: var(--series-4-light);
+  --series-5: var(--series-5-light);
+  --series-6: var(--series-6-light);
+}
+
+html[data-theme="dark"] {
+  --accent-blue: var(--accent-blue-dark);
+  --accent-red: var(--accent-red-dark);
+  --accent-yellow: var(--accent-yellow-dark);
+  --accent-yellow-fill: var(--accent-yellow-fill-dark);
+  --series-1: var(--accent-blue-dark);
+  --series-2: var(--accent-red-dark);
+  --series-3: var(--accent-yellow-dark);
+  --series-4: var(--series-4-dark);
+  --series-5: var(--series-5-dark);
+  --series-6: var(--series-6-dark);
+}
+
 @supports not (scrollbar-color: auto) {
   :root {
     scrollbar-width: auto;
@@ -147,7 +232,7 @@ body {
   flex-direction: column;
 }
 
-.visually-hidden:where(:not(:focus-within, :active)) {
+.visually-hidden {
   position: absolute !important;
   clip-path: inset(50%) !important;
   overflow: hidden !important;
@@ -160,17 +245,22 @@ body {
 }
 
 .skip-link:focus {
-  position: fixed;
+  position: fixed !important;
+  clip-path: none !important;
+  overflow: visible !important;
+  width: auto !important;
+  height: auto !important;
+  margin: 0 !important;
   inset-block-start: 0.75rem;
   inset-inline-start: 0.75rem;
   z-index: 100;
-  padding: 0.5rem 0.75rem;
+  padding: 0.5rem 0.75rem !important;
   background: var(--invert-bg);
   color: var(--invert-ink);
   font-family: var(--font-mono);
   font-weight: 700;
   text-decoration: none;
-  border: 2px solid var(--border);
+  border: 2px solid var(--border) !important;
 }
 
 :focus-visible {
@@ -295,8 +385,7 @@ select {
   color: var(--ink);
 }
 
-button,
-.file-picker-btn {
+button {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -312,6 +401,11 @@ button,
   text-decoration: none;
 }
 
+button:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
 .btn-primary {
   background: var(--invert-bg);
   color: var(--invert-ink);
@@ -322,8 +416,7 @@ button,
   color: var(--ink);
 }
 
-.btn-secondary:hover,
-.file-picker-btn:hover {
+.btn-secondary:hover {
   background: var(--surface-alt);
 }
 
@@ -366,20 +459,12 @@ input[type="radio"] {
   background: var(--surface-alt);
 }
 
-.upload-bar-row.is-dragover {
+.upload-bar-row.is-dragover,
+.upload-silo.is-dragover .upload-bar-row {
   border-color: var(--border);
-  border-width: 2px;
+  outline: 2px dashed var(--border);
+  outline-offset: -4px;
   background: var(--surface);
-}
-
-.file-picker-wrap {
-  position: relative;
-  flex: none;
-}
-
-.file-picker-wrap:has(input:focus-visible) .file-picker-btn {
-  outline: 3px solid var(--ink);
-  outline-offset: 2px;
 }
 
 .selected-files-summary {
@@ -619,16 +704,6 @@ input[type="radio"] {
   font-family: var(--font-mono);
   font-size: 0.8rem;
   color: var(--ink-muted);
-}
-
-.readout-strip {
-  padding: 0.65rem 0.85rem;
-  border: 1.5px solid var(--border-subtle);
-  background: var(--surface-alt);
-  font-family: var(--font-mono);
-  font-size: 0.82rem;
-  font-variant-numeric: tabular-nums;
-  overflow-wrap: anywhere;
 }
 
 /* KPI INTEGRITY COUNTERS */
@@ -1016,14 +1091,8 @@ tbody th {
   display: flex;
   flex-wrap: wrap;
   align-items: safe center;
-  justify-content: space-between;
+  justify-content: flex-end;
   gap: 0.5rem;
-}
-
-.logs-hint {
-  font-family: var(--font-mono);
-  font-size: 0.78rem;
-  color: var(--ink-muted);
 }
 
 .logs-list {
@@ -1103,6 +1172,22 @@ tbody th {
     --border-subtle: CanvasText;
     --invert-bg: Highlight;
     --invert-ink: HighlightText;
+    --accent-blue: LinkText;
+    --accent-red: CanvasText;
+    --accent-yellow: Highlight;
+    --accent-yellow-fill: Highlight;
+    --series-1: LinkText;
+    --series-2: CanvasText;
+    --series-3: Highlight;
+    --series-4: CanvasText;
+    --series-5: LinkText;
+    --series-6: Highlight;
+  }
+
+  dialog#loading-modal,
+  .pill,
+  .diag-alert {
+    border-color: CanvasText;
   }
 
   .silo-card,
@@ -1120,4 +1205,226 @@ tbody th {
   .tablist-bar [role="tab"][aria-selected="true"]::after {
     border-block-end-color: Highlight;
   }
+}
+
+/* BLOCKING LOADING MODAL (native <dialog> opened with showModal(); rest of page is blocked) */
+dialog:modal {
+  overscroll-behavior: contain;
+}
+
+dialog::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
+  background: rgb(0 0 0 / 0.72);
+}
+
+dialog#loading-modal[open] {
+  display: flex;
+  flex-direction: column;
+  gap: 0.85rem;
+  inline-size: min(34rem, calc(100vw - 2rem));
+  margin: auto;
+  padding: 1.5rem;
+  border: 2px solid var(--border);
+  background: var(--surface);
+  color: var(--ink);
+}
+
+#loading-modal h2 {
+  margin: 0;
+  padding-block-end: 0.5rem;
+  border-block-end: 2px solid var(--border);
+  font-family: var(--font-mono);
+  font-size: 1.05rem;
+  letter-spacing: 0.03em;
+}
+
+.loading-counter {
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: 0.82rem;
+  color: var(--ink-muted);
+  overflow-wrap: anywhere;
+}
+
+.loading-progress-row {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+}
+
+#loading-stage-label {
+  font-family: var(--font-mono);
+  font-size: 0.82rem;
+  font-weight: 700;
+}
+
+.loading-percent {
+  align-self: flex-end;
+  font-family: var(--font-mono);
+  font-size: 0.9rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+progress {
+  appearance: none;
+  border: 1px solid var(--border);
+  overflow: clip;
+  inline-size: 100%;
+  block-size: 18px;
+  background: var(--surface-alt);
+  container-type: inline-size;
+  --progress-bar-fill: var(--accent-blue);
+  --progress-bar-indeterminate-size: 30%;
+  --progress-bar-indeterminate-animation-duration: 1.5s;
+
+  @media (prefers-reduced-motion: reduce) {
+    --progress-bar-indeterminate-animation-duration: 10s;
+  }
+}
+
+progress:dir(rtl) {
+  --progress-bar-indeterminate-animation: progress-bar-indeterminate var(--progress-bar-indeterminate-animation-duration) infinite linear reverse;
+}
+
+progress:indeterminate {
+  --progress-bar-animation: var(
+      --progress-bar-indeterminate-animation,
+      progress-bar-indeterminate var(--progress-bar-indeterminate-animation-duration) infinite linear
+    );
+}
+
+progress::-webkit-progress-bar {
+  background: transparent;
+}
+
+progress::-webkit-progress-value {
+  background: var(--progress-bar-fill);
+  animation: var(--progress-bar-animation, revert-rule);
+}
+
+progress::-moz-progress-bar {
+  background: var(--progress-bar-fill);
+  animation: var(--progress-bar-animation, revert-rule);
+}
+
+@keyframes progress-bar-indeterminate {
+  from,
+  to {
+    inline-size: var(--progress-bar-indeterminate-size);
+    margin-right: auto;
+  }
+
+  from {
+    translate: -100%;
+  }
+
+  to {
+    translate: 100cqi;
+  }
+}
+
+/* PRIMARY-COLOR BADGES (always carry a glyph or text label; never color alone) */
+.pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  padding: 0.05rem 0.4rem;
+  border: 1.5px solid currentColor;
+  background: var(--surface);
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  font-weight: 700;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+.pill-blue {
+  color: var(--accent-blue);
+}
+
+.pill-red {
+  color: var(--accent-red);
+}
+
+.pill-yellow {
+  color: var(--accent-yellow);
+}
+
+.pill-dashed {
+  border-style: dashed;
+}
+
+.assoc-chip .pill {
+  margin-inline-end: 0.35rem;
+}
+
+.head-meta-group {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+/* ALIGN & LINK GRAPHICS AND RELATIONAL DIAGNOSTICS */
+.plan-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.plan-preview:empty {
+  display: none;
+}
+
+/* Full-width Combine/Link cards keep the plan graphics legible (viewBox 760 wide). */
+#panel-organize .two-col-silos {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.diag-section {
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+}
+
+.diag-section + .diag-section {
+  border-block-start: 1.5px solid var(--border-subtle);
+  padding-block-start: 0.9rem;
+}
+
+.diag-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 0.75rem;
+}
+
+.diag-controls .field-stack {
+  flex: 1 1 260px;
+}
+
+.diag-alert {
+  margin: 0;
+  padding: 0.5rem 0.7rem;
+  border: 2px solid var(--accent-red);
+  background: var(--surface);
+  color: var(--accent-red);
+  font-family: var(--font-mono);
+  font-size: 0.8rem;
+  font-weight: 700;
+  overflow-wrap: anywhere;
+}
+
+.diag-note {
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  color: var(--ink-muted);
+  overflow-wrap: anywhere;
+}
+
+.diag-note .pill {
+  margin-inline-end: 0.3rem;
 }
