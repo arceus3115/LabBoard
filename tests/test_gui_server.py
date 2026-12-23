@@ -19,6 +19,10 @@ from labboard_fabric.server import STATIC_DIR
 
 FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures"
 _HEX_COLOR_RE = re.compile(r"#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})\b")
+_APPROVED_COLOR_TOKEN_RE = re.compile(
+    r"^\s*--(?:accent-(?:blue|red|yellow|yellow-fill)|series-[1-6])-(?:light|dark)\s*:"
+)
+_BW_TOKEN_RE = re.compile(r"^\s*--bw-[a-z-]+\s*:")
 _INLINE_HANDLER_RE = re.compile(
     r"\bon(?:click|change|input|submit|keydown|load)\s*=", re.IGNORECASE
 )
@@ -111,15 +115,46 @@ def test_static_frontend_security_accessibility_and_monochrome_invariants() -> N
         http_urls = re.findall(r"http://[^\s\"')]+", asset_text)
         assert all(u == "http://www.w3.org/2000/svg" for u in http_urls)
 
-    # Pure monochrome palette check: every CSS hex color must have R == G == B.
-    hex_matches = _HEX_COLOR_RE.findall(css_text)
-    assert hex_matches, "Expected monochrome hex tokens in styles.css"
-    for hex_val in hex_matches:
+    # Blocking loading modal: native <dialog> with closedby="none" and a native <progress>.
+    assert re.search(r'<dialog id="loading-modal"[^>]*\bclosedby="none"', html_text)
+    assert '<progress id="loading-progress"' in html_text
+    assert 'role="dialog"' not in html_text
+    assert "aria-modal" not in html_text
+    assert ".showModal()" in js_text
+    assert "innerHTML" not in js_text
+    assert "eval(" not in js_text
+
+    # Monochrome structural base: every --bw-* hex color has R == G == B.
+    # Primary colors appear only inside the approved visual-aid tokens (light and dark).
+    bw_tokens: dict[str, int] = {}
+    approved_tokens: dict[str, int] = {}
+    for line in css_text.splitlines():
+        hexes = _HEX_COLOR_RE.findall(line)
+        if _BW_TOKEN_RE.match(line):
+            assert len(hexes) == 1, f"Expected one hex per --bw token: {line.strip()}"
+            bw_tokens[line.split(":")[0].strip()] = 1
+        elif _APPROVED_COLOR_TOKEN_RE.match(line):
+            assert len(hexes) == 1, f"Expected one hex per accent token: {line.strip()}"
+            approved_tokens[line.split(":")[0].strip()] = 1
+        else:
+            assert not hexes, f"Hex color outside approved tokens: {line.strip()}"
+            continue
+        hex_val = hexes[0]
         if len(hex_val) == 3:
             r, g, b = hex_val[0], hex_val[1], hex_val[2]
         else:
             r, g, b = hex_val[0:2], hex_val[2:4], hex_val[4:6]
-        assert r.lower() == g.lower() == b.lower(), f"Non-monochrome color #{hex_val} in styles.css"
+        if line.strip().startswith("--bw-"):
+            assert r.lower() == g.lower() == b.lower(), f"Non-monochrome {line.strip()}"
+    assert bw_tokens, "Expected monochrome --bw-* tokens in styles.css"
+    for theme in ("light", "dark"):
+        for name in ("accent-blue", "accent-red", "accent-yellow", "accent-yellow-fill"):
+            assert f"--{name}-{theme}" in approved_tokens
+        for idx in range(4, 7):
+            assert f"--series-{idx}-{theme}" in approved_tokens
+        assert any(k.startswith("--bw-") and k.endswith(f"-{theme}") for k in bw_tokens)
+    for idx in (1, 2, 3):
+        assert f"--series-{idx}" in css_text
 
     # Verify JS parses cleanly with Node when installed.
     node_bin = shutil.which("node")
@@ -368,6 +403,91 @@ def test_demo_study_visibility_associations_alignment_and_link_guards() -> None:
         assert st_reset == 200
         assert reset_data["workspace"]["datasets"] == []
         assert reset_data["workspace"]["views"] == []
+    finally:
+        mw.close()
+
+
+def test_demo_study_upset_alignment_and_linkage_diagnostics_through_middleware() -> None:
+    mw = LabBoardMiddleware(":memory:")
+    try:
+        assert _dispatch_json_post(mw, "/api/datasets/demo", {})[0] == 201
+
+        # [03] UpSet: exclusive partition of the entity union; canonical IDs keep leading zeros.
+        upset_resp = mw.dispatch("GET", "/api/views/upset", {})
+        assert upset_resp.status == 200
+        upset = json.loads(upset_resp.body.decode("utf-8"))
+        assert {d["dataset_id"] for d in upset["datasets"]} == {
+            "site_alpha_mri",
+            "site_beta_mri",
+            "clinical_assay",
+        }
+        assert sum(i["count"] for i in upset["intersections"]) == upset["total_union_entities"]
+        sample_ids = {e for i in upset["intersections"] for e in i["sample_entities"]}
+        assert "0001" in sample_ids
+
+        # Aligned view: per-source lanes and schema matrix keep machine-exclusive columns visible.
+        st_align, _ = _dispatch_json_post(
+            mw,
+            "/api/views/align",
+            {
+                "view_id": "all_sites_mri",
+                "title": "All Sites MRI",
+                "dataset_ids": ["site_alpha_mri", "site_beta_mri"],
+                "aligned_attributes": [
+                    {
+                        "concept_name": "subject_id",
+                        "sources": {
+                            "site_alpha_mri": "subject_id",
+                            "site_beta_mri": "subject_code",
+                        },
+                    },
+                    {
+                        "concept_name": "hippocampal_volume",
+                        "sources": {
+                            "site_alpha_mri": "hippocampus_vol_mm3",
+                            "site_beta_mri": "hippocampal_volume",
+                        },
+                    },
+                ],
+                "include_unmapped_attributes": True,
+            },
+        )
+        assert st_align == 201
+        aligned = json.loads(
+            mw.dispatch("GET", "/api/targets/all_sites_mri/visibility?limit=50", {}).body
+        )
+        align_diag = aligned["alignment_diagnostics"]
+        assert {"sources", "schema_matrix", "per_measure_sources"} <= set(align_diag)
+        assert "linkage_diagnostics" not in aligned
+
+        # Linked view: null-vs-orphan key accounting, attrition checks, and cross-link flags.
+        link_spec = {
+            "view_id": "mri_plus_clinical",
+            "title": "MRI + Clinical Assay",
+            "left_id": "all_sites_mri",
+            "right_id": "clinical_assay",
+            "left_keys": ["subject_id"],
+            "right_keys": ["participant_id"],
+            "join_type": "left",
+            "normalize_keys": True,
+        }
+        assert _dispatch_json_post(mw, "/api/views/link", link_spec)[0] == 201
+        linked = json.loads(
+            mw.dispatch("GET", "/api/targets/mri_plus_clinical/visibility?limit=50", {}).body
+        )
+        link_diag = linked["linkage_diagnostics"]
+        diag = link_diag["diagnostics"]
+        assert diag["left_null_key_rows"] == 0
+        assert diag["left_non_null_unmatched_rows"] == diag["left_unmatched_rows"] == 4
+        assert diag["row_multiplier"] == 1.0
+        assert sum(diag["key_match_breakdown"].values()) == diag["left_matched_rows"] == 30
+        shown_cross = sum(1 for a in linked["numeric_associations"] if a["is_cross_link"])
+        assert shown_cross > 0
+        # The count covers all pairs; the payload lists at most the 24 strongest.
+        assert link_diag["cross_link_association_count"] >= shown_cross
+        assert link_diag["attrition_checks"], "Expected matched-vs-unmatched attrition checks"
+        for check in link_diag["attrition_checks"]:
+            assert check["matched"]["n"] + check["unmatched"]["n"] > 0
     finally:
         mw.close()
 
