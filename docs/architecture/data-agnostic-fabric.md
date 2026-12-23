@@ -129,7 +129,9 @@ For every column in a dataset or organized view, `FabricCatalog.profile_relation
 
 - **Identity & Semantics:** `attribute_id`, `dataset_id`, `original_name`, `column_name`, `sqlite_type` (`INTEGER` | `REAL` | `TEXT`), `logical_type` (`integer` | `float` | `boolean` | `temporal` | `identifier` | `categorical` | `text` | `json_nested`), `role` (`DashboardRole`), `unit_hint` (`UnitHint`), and optional `description`.
 - **Completeness & Cardinality:** `n_total`, `n_non_null`, `n_null`, `n_zero`, `n_distinct`, `null_ratio`, `uniqueness_ratio`, and `is_candidate_key`.
-- **NumPy Distribution Summary (`NumericSummary`):** For numeric columns (`INTEGER`/`REAL`), NumPy computes `min`, `p25`, `median`, `mean`, `p75`, `max`, and `stddev`.
+- **NumPy Distribution Summary (`NumericSummary`):** For numeric columns (`INTEGER`/`REAL`), NumPy computes `min`, `p25`, `median`, `mean`, `p75`, `max`, and `stddev`. For mixed numeric + censored `TEXT` assay columns (e.g., `<LOD`, `ND`) where at least 50% of non-null cells are finite numbers (and `>= 2` finite values exist), raw `TEXT` storage and `coercion_warnings` remain unchanged while `n_censored` and `censored_numeric_summary` summarize the finite numeric subset.
+- **Broadened Axis & Grouping Hints:** `is_discrete_groupable` marks dimensions, booleans, and low-cardinality repeated integer columns (`2 <= n_distinct <= 15`, `n_non_null > n_distinct`) for grouped charts without losing their `measure` numeric summary; `is_temporal_axis` marks temporal columns, calendar `year` columns (`1800..2200`), and explicit elapsed time/step axes while excluding demographic `age` and scanner timing parameters (`TR`, `TE`).
+- **High-Cardinality Categorical Dimensions:** Repeated compact non-prose string labels (`n_distinct < n_non_null`, `uniqueness_ratio <= 0.85`, compact length) classify as `categorical` (`dimension`) rather than dropping into `metadata` above 20 distinct values.
 - **Categorical Frequencies (`ValueFrequency`):** Top values with exact counts and ratios (`top_values`).
 - **Diagnostics:** `coercion_warnings` capturing mixed tokens or unit-source conflicts.
 
@@ -157,8 +159,8 @@ Layer 3 lets researchers organize multiple heterogeneous datasets into unified, 
 
 Before building views, the fabric can inspect the catalog and propose ranked candidates:
 
-- **Vertical Alignment Suggestions (`suggest_attribute_alignments` -> `AlignmentCandidateSuggestion`):** Compares attributes across datasets by normalized name similarity, logical type compatibility, and unit compatibility. Emits `similarity_score`, `unit_compatible`, `suggested_concept_name`, and human-readable `rationale`.
-- **Horizontal Entity Link Suggestions (`suggest_entity_links` -> `LinkCandidateSuggestion`):** Compares identifier and candidate-key columns across datasets or views using exact and normalized key overlap (`exact_overlap_ratio`, `normalized_overlap_ratio`, `requires_normalization`, `estimated_cardinality`, and `rationale`).
+- **Vertical Alignment Suggestions (`suggest_attribute_alignments` -> `AlignmentCandidateSuggestion`) & Transitive Planner (`plan_alignment` / `auto_align_datasets`):** Compares attributes across 2..N datasets by normalized name similarity, logical type compatibility, and unit compatibility. `plan_alignment` transitively clusters compatible concepts (`<= 1` column per dataset per concept), separates `unit_conflicts` explicitly, and allocates a non-colliding `view_id`.
+- **Horizontal Entity Link Suggestions (`suggest_entity_links` -> `LinkCandidateSuggestion`) & Auto-Preconditioned Planner (`plan_entity_link` / `create_auto_linked_view`):** Compares identifier and foreign-key columns across datasets or views using exact, normalized (`trim`/`lower`), and safe canonical-ID-core overlap (e.g., `"SUB-0042"` ↔ `"0042"` in pure SQLite without mutating raw values), automatically upgrades `1:N`/`M:N` single keys to 2-column composite keys when that resolves fan-out, and allocates a non-colliding `view_id`.
 
 Suggestions are strictly read-only recommendations. No alignment or join activates until the researcher supplies an explicit spec.
 
