@@ -14,6 +14,9 @@
   };
   const SHAPE_KINDS = ["circle-solid", "square-hollow", "triangle-hollow", "diamond-hollow"];
   const SHAPE_GLYPHS = ["●", "□", "△", "◇"];
+  const LINE_DASHES = ["", "7 4", "2 3", "9 3 2 3"];
+  const MAX_GROUPS_SHOWN = 10;
+  const MAX_POINTS_PER_GROUP = 60;
 
   const state = {
     workspace: null,
@@ -24,11 +27,18 @@
     assocY: "",
     assocShape: "",
     showOverlay: true,
+    logX: false,
+    logY: false,
     distCol: "",
     rowsOffset: 0,
     rowsLimit: 50,
     themeIdx: 0,
     queuedFiles: [],
+    logs: [],
+    seenWarningKeys: new Set(),
+    alignPlan: null,
+    linkPlan: null,
+    linkKeyOverrideActive: false,
   };
 
   const el = {
@@ -42,11 +52,7 @@
     dropZone: document.getElementById("drop-zone"),
     fileInput: document.getElementById("file-input"),
     selectedFilesList: document.getElementById("selected-files-list"),
-    allSheets: document.getElementById("all-sheets"),
-    formatOverride: document.getElementById("format-override"),
     btnUploadSubmit: document.getElementById("btn-upload-submit"),
-    statusBanner: document.getElementById("status-banner"),
-    errorBanner: document.getElementById("error-banner"),
     targetRail: document.getElementById("target-rail"),
     tabs: Array.from(document.querySelectorAll('[role="tab"]')),
     panels: Array.from(document.querySelectorAll('[role="tabpanel"]')),
@@ -56,13 +62,24 @@
     assocQuickPicks: document.getElementById("assoc-quick-picks"),
     modeGrouped: document.getElementById("mode-grouped"),
     modeScatter: document.getElementById("mode-scatter"),
+    modeTemporalWrap: document.getElementById("mode-temporal-wrap"),
+    modeTemporal: document.getElementById("mode-temporal"),
+    modeCategoricalWrap: document.getElementById("mode-categorical-wrap"),
+    modeCategorical: document.getElementById("mode-categorical"),
     assocXLabel: document.getElementById("assoc-x-label"),
     assocXSelect: document.getElementById("assoc-x-select"),
+    assocYLabel: document.getElementById("assoc-y-label"),
     assocYSelect: document.getElementById("assoc-y-select"),
     scatterShapeWrap: document.getElementById("scatter-shape-wrap"),
     assocShapeSelect: document.getElementById("assoc-shape-select"),
+    assocOverlayWrap: document.getElementById("assoc-overlay-wrap"),
     assocOverlayToggle: document.getElementById("assoc-overlay-toggle"),
     assocOverlayLabel: document.getElementById("assoc-overlay-label"),
+    logControlsWrap: document.getElementById("log-controls-wrap"),
+    logXWrap: document.getElementById("log-x-wrap"),
+    assocLogX: document.getElementById("assoc-log-x"),
+    logYWrap: document.getElementById("log-y-wrap"),
+    assocLogY: document.getElementById("assoc-log-y"),
     assocSvgHost: document.getElementById("assoc-svg-host"),
     assocFigcaption: document.getElementById("assoc-figcaption"),
     assocReadout: document.getElementById("assoc-readout"),
@@ -75,39 +92,44 @@
     kpiNull: document.getElementById("kpi-null"),
     distSvgHost: document.getElementById("dist-svg-host"),
     distFigcaption: document.getElementById("dist-figcaption"),
-    distWarnings: document.getElementById("dist-warnings"),
     covSourcesBadge: document.getElementById("cov-sources-badge"),
     completenessList: document.getElementById("completeness-list"),
     crossFileList: document.getElementById("cross-file-list"),
     btnJumpOrganize: document.getElementById("btn-jump-organize"),
     schemaTargetMeta: document.getElementById("schema-target-meta"),
-    schemaWarningsHost: document.getElementById("schema-warnings-host"),
     schemaTbody: document.getElementById("schema-tbody"),
     alignForm: document.getElementById("align-form"),
-    alignViewId: document.getElementById("align-view-id"),
     alignTitle: document.getElementById("align-title"),
     alignDatasetsList: document.getElementById("align-datasets-list"),
-    alignSuggestionsList: document.getElementById("align-suggestions-list"),
-    alignIncludeUnmapped: document.getElementById("align-include-unmapped"),
+    alignPlanSummary: document.getElementById("align-plan-summary"),
+    alignMismatchWrap: document.getElementById("align-mismatch-wrap"),
+    alignMismatchLabel: document.getElementById("align-mismatch-label"),
     alignAllowMismatch: document.getElementById("align-allow-mismatch"),
+    alignSuggestionsList: document.getElementById("align-suggestions-list"),
+    btnAlignSubmit: document.getElementById("btn-align-submit"),
     linkForm: document.getElementById("link-form"),
-    linkViewId: document.getElementById("link-view-id"),
     linkTitle: document.getElementById("link-title"),
     linkLeftId: document.getElementById("link-left-id"),
-    linkLeftKey: document.getElementById("link-left-key"),
     linkRightId: document.getElementById("link-right-id"),
+    linkPlanSummary: document.getElementById("link-plan-summary"),
+    linkMnWrap: document.getElementById("link-mn-wrap"),
+    linkMnLabel: document.getElementById("link-mn-label"),
+    linkAllowMn: document.getElementById("link-allow-mn"),
+    linkLeftKey: document.getElementById("link-left-key"),
     linkRightKey: document.getElementById("link-right-key"),
     joinLeft: document.getElementById("join-left"),
     joinInner: document.getElementById("join-inner"),
-    linkNormalize: document.getElementById("link-normalize"),
-    linkAllowMn: document.getElementById("link-allow-mn"),
-    btnLinkPreview: document.getElementById("btn-link-preview"),
-    linkPreviewBox: document.getElementById("link-preview-box"),
+    btnLinkSubmit: document.getElementById("btn-link-submit"),
     rowsRangeLabel: document.getElementById("rows-range-label"),
     btnRowsPrev: document.getElementById("btn-rows-prev"),
     btnRowsNext: document.getElementById("btn-rows-next"),
     rowsThead: document.getElementById("rows-thead"),
     rowsTbody: document.getElementById("rows-tbody"),
+    logsDrawer: document.getElementById("logs-drawer"),
+    logsCount: document.getElementById("logs-count"),
+    logsBadges: document.getElementById("logs-badges"),
+    logsList: document.getElementById("logs-list"),
+    btnLogsClear: document.getElementById("btn-logs-clear"),
     footerTargetInfo: document.getElementById("footer-target-info"),
   };
 
@@ -160,20 +182,223 @@
     ];
   }
 
-  function setStatus(message) {
-    el.errorBanner.hidden = true;
-    el.statusBanner.textContent = `[OK] ${message}`;
-    el.statusBanner.hidden = false;
+  function isDiscreteGroupable(attr) {
+    if (!attr) return false;
+    if (attr.is_discrete_groupable) return true;
+    if (attr.role === "dimension" || attr.logical_type === "boolean") {
+      return attr.n_distinct >= 2;
+    }
+    return (
+      attr.logical_type === "integer" &&
+      attr.n_distinct >= 2 &&
+      attr.n_distinct <= 15 &&
+      attr.n_non_null > attr.n_distinct
+    );
   }
 
-  function setError(message) {
-    el.errorBanner.textContent = `[BLOCKED] ${message}`;
-    el.errorBanner.hidden = false;
+  function isTemporalAxis(attr) {
+    if (!attr) return false;
+    if (attr.is_temporal_axis) return true;
+    if (attr.role === "temporal" || attr.logical_type === "temporal") return true;
+    return (
+      attr.logical_type === "integer" &&
+      (attr.column_name.toLowerCase() === "year" || attr.column_name.toLowerCase() === "yr") &&
+      attr.numeric_summary !== null &&
+      attr.numeric_summary.min >= 1800 &&
+      attr.numeric_summary.max <= 2200
+    );
   }
 
-  function clearBanners() {
-    el.statusBanner.hidden = true;
-    el.errorBanner.hidden = true;
+  function getGroupableAttributes(descriptor) {
+    const attrs = allAttributesOf(descriptor);
+    const seen = new Set();
+    const out = [];
+    for (const a of descriptor.dimensions) {
+      if (a.n_distinct >= 2 && !seen.has(a.column_name)) {
+        seen.add(a.column_name);
+        out.push(a);
+      }
+    }
+    for (const a of attrs) {
+      if (!seen.has(a.column_name) && isDiscreteGroupable(a) && a.n_distinct >= 2) {
+        seen.add(a.column_name);
+        out.push(a);
+      }
+    }
+    if (out.length === 0) {
+      for (const a of [...descriptor.identifiers, ...descriptor.metadata_attributes]) {
+        if (a.n_distinct >= 2 && a.n_distinct <= 15 && !seen.has(a.column_name)) {
+          seen.add(a.column_name);
+          out.push(a);
+        }
+      }
+    }
+    return out;
+  }
+
+  function getTemporalAttributes(descriptor) {
+    const attrs = allAttributesOf(descriptor);
+    const seen = new Set();
+    const out = [];
+    for (const a of [...descriptor.temporals, ...attrs]) {
+      if (!seen.has(a.column_name) && isTemporalAxis(a) && a.n_distinct >= 2) {
+        seen.add(a.column_name);
+        out.push(a);
+      }
+    }
+    return out;
+  }
+
+  function naturalCompare(a, b) {
+    const na = Number(a);
+    const nb = Number(b);
+    if (Number.isFinite(na) && Number.isFinite(nb) && a.trim() !== "" && b.trim() !== "") {
+      return na - nb;
+    }
+    return a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" });
+  }
+
+  function computeAverageRanks(arr) {
+    const n = arr.length;
+    const indexed = arr.map((v, i) => ({ v, i })).sort((a, b) => a.v - b.v);
+    const ranks = new Array(n);
+    let i = 0;
+    while (i < n) {
+      let j = i + 1;
+      while (j < n && indexed[j].v === indexed[i].v) j += 1;
+      const avg = 0.5 * (i + j - 1) + 1;
+      for (let k = i; k < j; k += 1) {
+        ranks[indexed[k].i] = avg;
+      }
+      i = j;
+    }
+    return ranks;
+  }
+
+  function computeSpearmanRho(xs, ys) {
+    if (xs.length < 3) return null;
+    const rx = computeAverageRanks(xs);
+    const ry = computeAverageRanks(ys);
+    const mx = rx.reduce((a, b) => a + b, 0) / rx.length;
+    const my = ry.reduce((a, b) => a + b, 0) / ry.length;
+    let vx = 0;
+    let vy = 0;
+    let cov = 0;
+    for (let i = 0; i < rx.length; i += 1) {
+      const dx = rx[i] - mx;
+      const dy = ry[i] - my;
+      vx += dx * dx;
+      vy += dy * dy;
+      cov += dx * dy;
+    }
+    if (vx <= 0 || vy <= 0) return null;
+    return Math.max(-1, Math.min(1, cov / Math.sqrt(vx * vy)));
+  }
+
+  function formatTimestamp(date) {
+    const hh = String(date.getHours()).padStart(2, "0");
+    const mm = String(date.getMinutes()).padStart(2, "0");
+    const ss = String(date.getSeconds()).padStart(2, "0");
+    return `${hh}:${mm}:${ss}`;
+  }
+
+  // COLLAPSIBLE BOTTOM LOGS & DIAGNOSTICS DRAWER
+  function renderLogsDrawer() {
+    el.logsCount.textContent = String(state.logs.length);
+    clearNode(el.logsBadges);
+
+    const counts = { OK: 0, WARN: 0, ERROR: 0 };
+    for (const entry of state.logs) {
+      if (counts[entry.level] !== undefined) counts[entry.level] += 1;
+    }
+
+    for (const [level, count] of Object.entries(counts)) {
+      if (count === 0) continue;
+      const badge = document.createElement("span");
+      badge.className = level === "ERROR" ? "log-badge log-badge-error" : "log-badge";
+      badge.textContent = `[${level}: ${count}]`;
+      el.logsBadges.appendChild(badge);
+    }
+
+    clearNode(el.logsList);
+    if (state.logs.length === 0) {
+      const emptyLi = document.createElement("li");
+      emptyLi.className = "log-empty";
+      emptyLi.textContent = "No events recorded yet.";
+      el.logsList.appendChild(emptyLi);
+      return;
+    }
+
+    for (const entry of state.logs) {
+      const li = document.createElement("li");
+      li.className = "log-entry";
+
+      const ts = document.createElement("span");
+      ts.className = "log-time";
+      ts.textContent = entry.time;
+
+      const tag = document.createElement("span");
+      tag.className = entry.level === "ERROR" ? "log-tag log-tag-error" : "log-tag";
+      tag.textContent = `[${entry.level}]`;
+
+      const msg = document.createElement("span");
+      msg.textContent = entry.message;
+
+      li.appendChild(ts);
+      li.appendChild(tag);
+      li.appendChild(msg);
+      el.logsList.appendChild(li);
+    }
+  }
+
+  function addLog(level, message, dedupeKey = null) {
+    if (dedupeKey) {
+      if (state.seenWarningKeys.has(dedupeKey)) return;
+      state.seenWarningKeys.add(dedupeKey);
+    }
+    state.logs.unshift({
+      level,
+      message,
+      time: formatTimestamp(new Date()),
+    });
+    if (state.logs.length > 200) {
+      state.logs.length = 200;
+    }
+    if (level === "ERROR") {
+      el.logsDrawer.open = true;
+    }
+    renderLogsDrawer();
+  }
+
+  function logOk(message) {
+    addLog("OK", message);
+  }
+
+  function logWarn(message, dedupeKey = null) {
+    addLog("WARN", message, dedupeKey);
+  }
+
+  function logError(message) {
+    addLog("ERROR", message);
+  }
+
+  el.btnLogsClear.addEventListener("click", () => {
+    state.logs = [];
+    state.seenWarningKeys.clear();
+    renderLogsDrawer();
+  });
+
+  function logDescriptorDiagnostics(descriptor) {
+    if (!descriptor) return;
+    const tid = descriptor.target_id;
+    for (const w of descriptor.warnings || []) {
+      logWarn(`${tid}: ${w}`, `desc:${tid}:${w}`);
+    }
+    for (const attr of allAttributesOf(descriptor)) {
+      for (const w of attr.coercion_warnings || []) {
+        logWarn(`${tid}.${attr.original_name}: ${w}`, `attr:${tid}:${attr.column_name}:${w}`);
+      }
+    }
   }
 
   async function apiJson(url, options = {}) {
@@ -229,6 +454,10 @@
     if (targetPanelId === "panel-rows" && state.activeTargetId) {
       loadRawRows();
     }
+    if (targetPanelId === "panel-organize") {
+      refreshAlignPlan();
+      refreshLinkPlan();
+    }
   }
 
   el.tabs.forEach((tab, idx) => {
@@ -253,21 +482,24 @@
     });
   });
 
-  // FILE QUEUE & DRAG-AND-DROP
+  // COMPACT FILE PICKER & DRAG-AND-DROP (auto-uploads on select or drop, all_sheets=true)
   function updateQueuedFilesDisplay(files) {
     state.queuedFiles = Array.from(files || []);
     if (state.queuedFiles.length === 0) {
-      el.selectedFilesList.textContent = "No files queued.";
+      el.selectedFilesList.textContent = "No files selected";
       return;
     }
     const summary = state.queuedFiles
       .map((f) => `${f.name} (${(f.size / 1024).toFixed(1)} KiB)`)
-      .join(" | ");
-    el.selectedFilesList.textContent = `Queued (${state.queuedFiles.length}): ${summary}`;
+      .join(", ");
+    el.selectedFilesList.textContent = summary;
   }
 
   el.fileInput.addEventListener("change", () => {
     updateQueuedFilesDisplay(el.fileInput.files);
+    if (state.queuedFiles.length > 0) {
+      uploadFiles(state.queuedFiles);
+    }
   });
 
   ["dragenter", "dragover"].forEach((evtName) => {
@@ -293,22 +525,16 @@
 
   async function uploadFiles(files) {
     if (!files || files.length === 0) {
-      setError("Select or drop at least one data file before uploading.");
+      logError("Select or drop at least one data file before uploading.");
       return;
     }
-    clearBanners();
     el.btnUploadSubmit.disabled = true;
     try {
       const formData = new FormData();
       for (const file of files) {
         formData.append("files", file, file.name);
       }
-      if (el.allSheets.checked) {
-        formData.append("all_sheets", "true");
-      }
-      if (el.formatOverride.value) {
-        formData.append("format_override", el.formatOverride.value);
-      }
+      formData.append("all_sheets", "true");
 
       const data = await apiJson("/api/datasets/upload", {
         method: "POST",
@@ -319,16 +545,16 @@
       const totalMs = data.metrics.reduce((acc, m) => acc + m.total_ms, 0);
       const sidecarNote =
         data.paired_sidecars && data.paired_sidecars.length > 0
-          ? ` | Paired sidecars: ${data.paired_sidecars.map((s) => s.sidecar_file).join(", ")}`
+          ? ` · Paired sidecars: ${data.paired_sidecars.map((s) => s.sidecar_file).join(", ")}`
           : "";
-      setStatus(`Ingested ${names.join(", ")} in ${totalMs.toFixed(1)} ms${sidecarNote}`);
+      logOk(`Ingested ${names.join(", ")} in ${totalMs.toFixed(1)} ms${sidecarNote}`);
 
       el.fileInput.value = "";
       updateQueuedFilesDisplay([]);
       const preferredTarget = data.ingested.length > 0 ? data.ingested[0].dataset_id : null;
       applyWorkspaceUpdate(data.workspace, preferredTarget);
     } catch (err) {
-      setError(err.message);
+      logError(err.message);
     } finally {
       el.btnUploadSubmit.disabled = false;
     }
@@ -342,24 +568,22 @@
   });
 
   el.btnLoadDemo.addEventListener("click", async () => {
-    clearBanners();
     el.btnLoadDemo.disabled = true;
     try {
       const data = await apiJson("/api/datasets/demo", { method: "POST" });
       const totalMs = data.metrics.reduce((acc, m) => acc + m.total_ms, 0);
-      setStatus(
-        `Loaded synthetic multi-site demo (${data.ingested.length} datasets) in ${totalMs.toFixed(1)} ms.`
+      logOk(
+        `Loaded demo study (${data.ingested.length} datasets) in ${totalMs.toFixed(1)} ms.`
       );
       applyWorkspaceUpdate(data.workspace, data.ingested[0].dataset_id);
     } catch (err) {
-      setError(err.message);
+      logError(err.message);
     } finally {
       el.btnLoadDemo.disabled = false;
     }
   });
 
   el.btnResetWs.addEventListener("click", async () => {
-    clearBanners();
     try {
       const data = await apiJson("/api/workspace/reset", {
         method: "POST",
@@ -368,10 +592,13 @@
       });
       state.activeTargetId = null;
       state.visibility = null;
-      setStatus("Session cleared. Ready for new data uploads.");
+      state.alignPlan = null;
+      state.linkPlan = null;
+      state.seenWarningKeys.clear();
+      logOk("Session cleared.");
       applyWorkspaceUpdate(data.workspace, null);
     } catch (err) {
-      setError(err.message);
+      logError(err.message);
     }
   });
 
@@ -477,6 +704,7 @@
       el.graphsEmpty.hidden = true;
       el.graphsWorkspace.hidden = false;
       el.footerTargetInfo.textContent = `ACTIVE TARGET: ${vis.descriptor.target_id} (${vis.descriptor.row_count} rows)`;
+      logDescriptorDiagnostics(vis.descriptor);
       initializeTargetSelectors(vis);
       renderAllVisibilityViews();
       renderSchemaTable(vis.descriptor);
@@ -485,7 +713,7 @@
         loadRawRows();
       }
     } catch (err) {
-      setError(err.message);
+      logError(err.message);
     }
   }
 
@@ -506,10 +734,13 @@
     const desc = vis.descriptor;
     const attrs = allAttributesOf(desc);
     const measures = desc.measures;
-    const dims = [
-      ...desc.dimensions,
-      ...desc.identifiers.filter((a) => a.n_distinct >= 2 && a.n_distinct <= 12),
-    ];
+    const groupables = getGroupableAttributes(desc);
+    const temporals = getTemporalAttributes(desc);
+    const catAssocs = vis.categorical_associations || [];
+    const tempAssocs = vis.temporal_associations || [];
+
+    state.logX = false;
+    state.logY = false;
 
     // Pick best initial mode & columns from backend-ranked associations.
     if (vis.grouped_associations.length > 0) {
@@ -522,20 +753,38 @@
       state.assocMode = "scatter";
       state.assocX = top.x_col;
       state.assocY = top.y_col;
-    } else if (dims.length > 0 && measures.length > 0) {
+    } else if (tempAssocs.length > 0) {
+      const top = tempAssocs[0];
+      state.assocMode = "temporal";
+      state.assocX = top.time_col;
+      state.assocY = top.measure_col;
+    } else if (measures.length === 0 && (catAssocs.length > 0 || groupables.length >= 2)) {
+      state.assocMode = "categorical";
+      if (catAssocs.length > 0) {
+        state.assocX = catAssocs[0].row_col;
+        state.assocY = catAssocs[0].col_col;
+      } else {
+        state.assocX = groupables[0].column_name;
+        state.assocY = groupables[1].column_name;
+      }
+    } else if (groupables.length > 0 && measures.length > 0) {
       state.assocMode = "grouped";
-      state.assocX = dims[0].column_name;
+      state.assocX = groupables[0].column_name;
       state.assocY = measures[0].column_name;
     } else if (measures.length >= 2) {
       state.assocMode = "scatter";
       state.assocX = measures[0].column_name;
       state.assocY = measures[1].column_name;
+    } else if (temporals.length > 0 && measures.length >= 1) {
+      state.assocMode = "temporal";
+      state.assocX = temporals[0].column_name;
+      state.assocY = measures[0].column_name;
     } else if (measures.length === 1) {
       state.assocMode = "grouped";
       state.assocX = attrs[0] ? attrs[0].column_name : "";
       state.assocY = measures[0].column_name;
     } else {
-      state.assocMode = "grouped";
+      state.assocMode = "categorical";
       state.assocX = attrs[0] ? attrs[0].column_name : "";
       state.assocY = attrs[1] ? attrs[1].column_name : state.assocX;
     }
@@ -554,23 +803,89 @@
     );
   }
 
+  function updateLogScaleControls() {
+    if (!state.visibility || state.assocMode !== "scatter") {
+      el.logControlsWrap.hidden = true;
+      el.logXWrap.hidden = true;
+      el.logYWrap.hidden = true;
+      state.logX = false;
+      state.logY = false;
+      el.assocLogX.checked = false;
+      el.assocLogY.checked = false;
+      return;
+    }
+
+    const desc = state.visibility.descriptor;
+    const attrMap = new Map(allAttributesOf(desc).map((a) => [a.column_name, a]));
+    const xAttr = attrMap.get(state.assocX);
+    const yAttr = attrMap.get(state.assocY);
+    const matchNum = (state.visibility.numeric_associations || []).find(
+      (n) =>
+        (n.x_col === state.assocX && n.y_col === state.assocY) ||
+        (n.x_col === state.assocY && n.y_col === state.assocX)
+    );
+
+    const canLogAxis = (attr, recommended) => {
+      if (recommended) return true;
+      if (!attr || !attr.numeric_summary) return false;
+      const ns = attr.numeric_summary;
+      return ns.min > 0 && ns.max / ns.min > 50;
+    };
+
+    const showLogX = matchNum
+      ? matchNum.x_col === state.assocX
+        ? Boolean(matchNum.x_log_recommended)
+        : Boolean(matchNum.y_log_recommended)
+      : canLogAxis(xAttr, false);
+    const showLogY = matchNum
+      ? matchNum.y_col === state.assocY
+        ? Boolean(matchNum.y_log_recommended)
+        : Boolean(matchNum.x_log_recommended)
+      : canLogAxis(yAttr, false);
+
+    if (!showLogX) {
+      state.logX = false;
+      el.assocLogX.checked = false;
+    }
+    if (!showLogY) {
+      state.logY = false;
+      el.assocLogY.checked = false;
+    }
+    el.logXWrap.hidden = !showLogX;
+    el.logYWrap.hidden = !showLogY;
+    el.logControlsWrap.hidden = !showLogX && !showLogY;
+  }
+
   function syncAssocControls() {
     if (!state.visibility) return;
     const desc = state.visibility.descriptor;
     const attrs = allAttributesOf(desc);
     const measures = desc.measures;
-    const groupables = [
-      ...desc.dimensions,
-      ...desc.identifiers.filter((a) => a.n_distinct >= 2 && a.n_distinct <= 12),
-      ...desc.metadata_attributes.filter((a) => a.n_distinct >= 2 && a.n_distinct <= 12),
-    ];
+    const groupables = getGroupableAttributes(desc);
+    const temporals = getTemporalAttributes(desc);
+
+    const hasTemporal = temporals.length > 0 && measures.length > 0;
+    const hasCategorical = groupables.length >= 2;
+    el.modeTemporalWrap.hidden = !hasTemporal;
+    el.modeCategoricalWrap.hidden = !hasCategorical;
+
+    if (state.assocMode === "temporal" && !hasTemporal) {
+      state.assocMode = measures.length > 0 ? "grouped" : "categorical";
+    }
+    if (state.assocMode === "categorical" && !hasCategorical && measures.length > 0) {
+      state.assocMode = "grouped";
+    }
 
     el.modeGrouped.checked = state.assocMode === "grouped";
     el.modeScatter.checked = state.assocMode === "scatter";
+    el.modeTemporal.checked = state.assocMode === "temporal";
+    el.modeCategorical.checked = state.assocMode === "categorical";
 
     if (state.assocMode === "grouped") {
-      el.assocXLabel.textContent = "Group / Site Axis";
+      el.assocXLabel.textContent = "Group Axis";
+      el.assocYLabel.textContent = "Y Axis (Measure)";
       el.scatterShapeWrap.hidden = true;
+      el.assocOverlayWrap.hidden = false;
       el.assocOverlayLabel.textContent = "Show Mean ± SD Bar & Whisker";
       const xOpts = (groupables.length > 0 ? groupables : attrs).map((a) => ({
         value: a.column_name,
@@ -580,9 +895,20 @@
         state.assocX = xOpts[0].value;
       }
       populateSelect(el.assocXSelect, xOpts, state.assocX);
-    } else {
+
+      const yOpts = (measures.length > 0 ? measures : attrs).map((a) => ({
+        value: a.column_name,
+        label: formatAttrLabel(a),
+      }));
+      if (!yOpts.some((o) => o.value === state.assocY) && yOpts.length > 0) {
+        state.assocY = yOpts.find((o) => o.value !== state.assocX)?.value || yOpts[0].value;
+      }
+      populateSelect(el.assocYSelect, yOpts, state.assocY);
+    } else if (state.assocMode === "scatter") {
       el.assocXLabel.textContent = "X Axis (Measure)";
+      el.assocYLabel.textContent = "Y Axis (Measure)";
       el.scatterShapeWrap.hidden = false;
+      el.assocOverlayWrap.hidden = false;
       el.assocOverlayLabel.textContent = "Show OLS Linear Trend";
       const mOpts = (measures.length > 0 ? measures : attrs).map((a) => ({
         value: a.column_name,
@@ -592,37 +918,73 @@
         state.assocX = mOpts[0].value;
       }
       populateSelect(el.assocXSelect, mOpts, state.assocX);
-    }
 
-    const yOpts = (measures.length > 0 ? measures : attrs).map((a) => ({
-      value: a.column_name,
-      label: formatAttrLabel(a),
-    }));
-    if (!yOpts.some((o) => o.value === state.assocY) && yOpts.length > 0) {
-      state.assocY =
-        state.assocMode === "scatter" && yOpts.length > 1 && yOpts[0].value === state.assocX
-          ? yOpts[1].value
-          : yOpts[0].value;
+      if (!mOpts.some((o) => o.value === state.assocY) && mOpts.length > 0) {
+        state.assocY =
+          mOpts.length > 1 && mOpts[0].value === state.assocX ? mOpts[1].value : mOpts[0].value;
+      }
+      populateSelect(el.assocYSelect, mOpts, state.assocY);
+    } else if (state.assocMode === "temporal") {
+      el.assocXLabel.textContent = "Time / Step Axis";
+      el.assocYLabel.textContent = "Y Axis (Measure)";
+      el.scatterShapeWrap.hidden = false;
+      el.assocOverlayWrap.hidden = false;
+      el.assocOverlayLabel.textContent = "Show Observation Points";
+      const tOpts = temporals.map((a) => ({
+        value: a.column_name,
+        label: `${a.original_name} (${a.n_distinct} steps)`,
+      }));
+      if (!tOpts.some((o) => o.value === state.assocX) && tOpts.length > 0) {
+        state.assocX = tOpts[0].value;
+      }
+      populateSelect(el.assocXSelect, tOpts, state.assocX);
+
+      const mOpts = measures
+        .filter((m) => m.column_name !== state.assocX)
+        .map((a) => ({ value: a.column_name, label: formatAttrLabel(a) }));
+      const finalY = mOpts.length > 0 ? mOpts : attrs.map((a) => ({ value: a.column_name, label: formatAttrLabel(a) }));
+      if (!finalY.some((o) => o.value === state.assocY) && finalY.length > 0) {
+        state.assocY = finalY[0].value;
+      }
+      populateSelect(el.assocYSelect, finalY, state.assocY);
+    } else {
+      el.assocXLabel.textContent = "Row Category";
+      el.assocYLabel.textContent = "Column Category";
+      el.scatterShapeWrap.hidden = true;
+      el.assocOverlayWrap.hidden = true;
+      const cOpts = (groupables.length > 0 ? groupables : attrs).map((a) => ({
+        value: a.column_name,
+        label: `${a.original_name} (${a.n_distinct} values)`,
+      }));
+      if (!cOpts.some((o) => o.value === state.assocX) && cOpts.length > 0) {
+        state.assocX = cOpts[0].value;
+      }
+      if (!cOpts.some((o) => o.value === state.assocY) && cOpts.length > 0) {
+        state.assocY = cOpts.find((o) => o.value !== state.assocX)?.value || cOpts[0].value;
+      }
+      populateSelect(el.assocXSelect, cOpts, state.assocX);
+      populateSelect(el.assocYSelect, cOpts, state.assocY);
     }
-    populateSelect(el.assocYSelect, yOpts, state.assocY);
 
     const shapeOpts = [
-      { value: "", label: "None (Single solid marker ●)" },
+      { value: "", label: "None (Overall)" },
       ...groupables
-        .filter((a) => a.n_distinct <= 4)
-        .map((a) => ({ value: a.column_name, label: `${a.original_name} (${a.n_distinct} shapes)` })),
+        .filter((a) => a.n_distinct <= 4 && a.column_name !== state.assocX && a.column_name !== state.assocY)
+        .map((a) => ({ value: a.column_name, label: `${a.original_name} (${a.n_distinct} groups)` })),
     ];
     if (!shapeOpts.some((o) => o.value === state.assocShape)) {
       state.assocShape = "";
     }
     populateSelect(el.assocShapeSelect, shapeOpts, state.assocShape);
+    updateLogScaleControls();
   }
 
   function renderQuickAssociationChips() {
     clearNode(el.assocQuickPicks);
     if (!state.visibility) return;
     const picks = [];
-    for (const g of state.visibility.grouped_associations.slice(0, 4)) {
+
+    for (const g of (state.visibility.grouped_associations || []).slice(0, 3)) {
       picks.push({
         mode: "grouped",
         x: g.group_col,
@@ -630,13 +992,37 @@
         label: `${g.group_label} → ${g.measure_label} (η²=${g.eta_squared.toFixed(2)})`,
       });
     }
-    for (const n of state.visibility.numeric_associations.slice(0, 4)) {
-      const rTxt = n.fit_available && n.r !== null ? `r=${n.r.toFixed(2)}` : `n=${n.n_paired}`;
+    for (const n of (state.visibility.numeric_associations || []).slice(0, 3)) {
+      const rhoVal = n.spearman_rho !== null && n.spearman_rho !== undefined ? n.spearman_rho : null;
+      const statTxt =
+        n.fit_available && n.r !== null
+          ? rhoVal !== null && Math.abs(rhoVal) - Math.abs(n.r) > 0.08
+            ? `r=${n.r.toFixed(2)}, ρ=${rhoVal.toFixed(2)}`
+            : `r=${n.r.toFixed(2)}`
+          : `n=${n.n_paired}`;
       picks.push({
         mode: "scatter",
         x: n.x_col,
         y: n.y_col,
-        label: `${n.x_label} ↔ ${n.y_label} (${rTxt})`,
+        label: `${n.x_label} ↔ ${n.y_label} (${statTxt})`,
+      });
+    }
+    for (const t of (state.visibility.temporal_associations || []).slice(0, 2)) {
+      const rhoTxt =
+        t.trend_rho !== null && t.trend_rho !== undefined ? `ρ=${t.trend_rho.toFixed(2)}` : `${t.n_timepoints} pts`;
+      picks.push({
+        mode: "temporal",
+        x: t.time_col,
+        y: t.measure_col,
+        label: `${t.time_label} ↗ ${t.measure_label} (${rhoTxt})`,
+      });
+    }
+    for (const c of (state.visibility.categorical_associations || []).slice(0, 2)) {
+      picks.push({
+        mode: "categorical",
+        x: c.row_col,
+        y: c.col_col,
+        label: `${c.row_label} × ${c.col_label} (V=${c.cramers_v.toFixed(2)})`,
       });
     }
 
@@ -660,6 +1046,8 @@
         state.assocMode = p.mode;
         state.assocX = p.x;
         state.assocY = p.y;
+        state.logX = false;
+        state.logY = false;
         syncAssocControls();
         renderAssociationGraph();
         renderQuickAssociationChips();
@@ -672,7 +1060,11 @@
   function computeTicks(minVal, maxVal, count = 5) {
     if (minVal === maxVal) {
       const delta = minVal === 0 ? 1 : Math.abs(minVal) * 0.2;
-      return { min: minVal - delta, max: maxVal + delta, ticks: [minVal - delta, minVal, maxVal + delta] };
+      return {
+        min: minVal - delta,
+        max: maxVal + delta,
+        ticks: [minVal - delta, minVal, maxVal + delta],
+      };
     }
     const pad = (maxVal - minVal) * 0.08;
     const lo = minVal - pad;
@@ -740,7 +1132,10 @@
     const attrMap = new Map(allAttributesOf(desc).map((a) => [a.column_name, a]));
     const xAttr = attrMap.get(state.assocX);
     const yAttr = attrMap.get(state.assocY);
-    el.assocTargetBadge.textContent = `${desc.title} · ${desc.row_count} rows`;
+    const sampleNote = state.visibility.rows_sampled
+      ? ` · plotting ${state.visibility.returned_rows} strided of ${desc.row_count} rows`
+      : ` · ${desc.row_count} rows`;
+    el.assocTargetBadge.textContent = `${desc.title}${sampleNote}`;
 
     if (!xAttr || !yAttr) {
       const p = document.createElement("p");
@@ -752,6 +1147,10 @@
 
     if (state.assocMode === "scatter") {
       renderScatterSvg(rows, xAttr, yAttr, attrMap);
+    } else if (state.assocMode === "temporal") {
+      renderTemporalTrendSvg(rows, xAttr, yAttr, attrMap);
+    } else if (state.assocMode === "categorical") {
+      renderCategoricalBreakdownSvg(rows, xAttr, yAttr);
     } else {
       renderGroupedStripSvg(rows, xAttr, yAttr);
     }
@@ -764,16 +1163,23 @@
     const plotW = W - m.left - m.right;
     const plotH = H - m.top - m.bottom;
 
+    const useLogX = state.logX;
+    const useLogY = state.logY;
     const shapeAttr = state.assocShape ? attrMap.get(state.assocShape) : null;
     const shapeOrder = [];
     const points = [];
-    let excluded = 0;
+    let excludedNull = 0;
+    let excludedNonPos = 0;
 
     for (const row of rows) {
       const vx = row[xAttr.column_name];
       const vy = row[yAttr.column_name];
       if (typeof vx !== "number" || typeof vy !== "number" || !Number.isFinite(vx) || !Number.isFinite(vy)) {
-        excluded += 1;
+        excludedNull += 1;
+        continue;
+      }
+      if ((useLogX && vx <= 0) || (useLogY && vy <= 0)) {
+        excludedNonPos += 1;
         continue;
       }
       let shapeKey = "all";
@@ -781,13 +1187,20 @@
         shapeKey = String(row[shapeAttr.column_name]);
         if (!shapeOrder.includes(shapeKey)) shapeOrder.push(shapeKey);
       }
-      points.push({ x: vx, y: vy, shapeKey, sourceRow: row._lb_source_row ?? "?" });
+      points.push({
+        rawX: vx,
+        rawY: vy,
+        x: useLogX ? Math.log10(vx) : vx,
+        y: useLogY ? Math.log10(vy) : vy,
+        shapeKey,
+        sourceRow: row._lb_source_row ?? "?",
+      });
     }
 
     if (points.length === 0) {
       const p = document.createElement("p");
       p.className = "empty-inline";
-      p.textContent = `No paired finite numeric observations for ${xAttr.original_name} vs ${yAttr.original_name}.`;
+      p.textContent = `No paired finite observations for ${xAttr.original_name} vs ${yAttr.original_name}.`;
       el.assocSvgHost.appendChild(p);
       el.assocFigcaption.textContent = "";
       return;
@@ -809,11 +1222,11 @@
       svgEl(
         "title",
         { id: "assoc-svg-title" },
-        `Scatter plot of ${formatAttrLabel(yAttr)} versus ${formatAttrLabel(xAttr)} (n=${points.length})`
+        `Scatter plot of ${formatAttrLabel(yAttr)} versus ${formatAttrLabel(xAttr)} (${points.length} plotted points)`
       )
     );
 
-    // Crisp L-shaped axes ONLY (zero interior gridlines for maximum clarity).
+    // L-shaped axes only.
     svg.appendChild(
       svgEl("line", {
         x1: m.left,
@@ -835,7 +1248,6 @@
       })
     );
 
-    // Outward ticks on X and Y axes.
     for (const tv of xScale.ticks) {
       const px = sx(tv);
       svg.appendChild(
@@ -858,7 +1270,7 @@
             "font-size": "11",
             fill: "var(--ink)",
           },
-          fmtNum(tv)
+          useLogX ? fmtNum(10 ** tv) : fmtNum(tv)
         )
       );
     }
@@ -885,12 +1297,14 @@
             "font-size": "11",
             fill: "var(--ink)",
           },
-          fmtNum(tv)
+          useLogY ? fmtNum(10 ** tv) : fmtNum(tv)
         )
       );
     }
 
-    // Axis titles with units.
+    const xAxisTitle = useLogX ? `log10(${formatAttrLabel(xAttr)})` : formatAttrLabel(xAttr);
+    const yAxisTitle = useLogY ? `log10(${formatAttrLabel(yAttr)})` : formatAttrLabel(yAttr);
+
     svg.appendChild(
       svgEl(
         "text",
@@ -902,7 +1316,7 @@
           "font-weight": "700",
           fill: "var(--ink)",
         },
-        formatAttrLabel(xAttr)
+        xAxisTitle
       )
     );
     svg.appendChild(
@@ -917,11 +1331,20 @@
           fill: "var(--ink)",
           transform: `rotate(-90 18 ${m.top + plotH / 2})`,
         },
-        formatAttrLabel(yAttr)
+        yAxisTitle
       )
     );
 
-    // Compute OLS linear fit when predictor & response vary.
+    // Prefer exact full-dataset backend stats when in linear mode; compute in transformed space when log-scaled.
+    const serverMatch =
+      !useLogX && !useLogY
+        ? (state.visibility.numeric_associations || []).find(
+            (n) =>
+              (n.x_col === xAttr.column_name && n.y_col === yAttr.column_name) ||
+              (n.x_col === yAttr.column_name && n.y_col === xAttr.column_name)
+          )
+        : null;
+
     const meanX = xs.reduce((a, b) => a + b, 0) / xs.length;
     const meanY = ys.reduce((a, b) => a + b, 0) / ys.length;
     let varX = 0;
@@ -934,12 +1357,27 @@
       varY += dy * dy;
       covXY += dx * dy;
     }
-    const fitOk = points.length >= 3 && varX > 0 && varY > 0;
-    const slope = fitOk ? covXY / varX : null;
-    const intercept = fitOk ? meanY - slope * meanX : null;
-    const pearsonR = fitOk ? covXY / Math.sqrt(varX * varY) : null;
 
-    if (fitOk && state.showOverlay) {
+    const localFitOk = points.length >= 3 && varX > 0 && varY > 0;
+    const localSlope = localFitOk ? covXY / varX : null;
+    const localIntercept = localFitOk ? meanY - localSlope * meanX : null;
+    const localR = localFitOk ? covXY / Math.sqrt(varX * varY) : null;
+    const localRho = localFitOk ? computeSpearmanRho(xs, ys) : null;
+
+    const directMatch =
+      serverMatch &&
+      serverMatch.x_col === xAttr.column_name &&
+      serverMatch.y_col === yAttr.column_name;
+
+    const fitOk = serverMatch ? serverMatch.fit_available : localFitOk;
+    const pearsonR = serverMatch ? serverMatch.r : localR;
+    const spearmanRho = serverMatch ? serverMatch.spearman_rho : localRho;
+    const slope = directMatch ? serverMatch.slope : localSlope;
+    const intercept = directMatch ? serverMatch.intercept : localIntercept;
+    const nPairedDisplay = serverMatch ? serverMatch.n_paired : points.length;
+    const nExcludedDisplay = serverMatch ? serverMatch.n_excluded_null : excludedNull;
+
+    if (fitOk && state.showOverlay && slope !== null && intercept !== null) {
       const x1 = Math.min(...xs);
       const x2 = Math.max(...xs);
       svg.appendChild(
@@ -955,17 +1393,22 @@
       );
     }
 
-    // Plot high-contrast geometric markers.
-    for (const pt of points) {
-      const shapeIdx = shapeAttr ? Math.max(0, shapeOrder.indexOf(pt.shapeKey)) % SHAPE_KINDS.length : 0;
+    // Cap focusable marker DOM nodes when plotting dense datasets so SVG stays snappy.
+    const maxPlotMarkers = 600;
+    const stride = points.length > maxPlotMarkers ? points.length / maxPlotMarkers : 1;
+    const markerRadius = points.length > 250 ? 3.2 : 4.5;
+    for (let idx = 0; idx < points.length; idx += stride) {
+      const pt = points[Math.floor(idx)];
+      const shapeIdx = shapeAttr
+        ? Math.max(0, shapeOrder.indexOf(pt.shapeKey)) % SHAPE_KINDS.length
+        : 0;
       const shapeKind = SHAPE_KINDS[shapeIdx];
-      const info = `Row ${pt.sourceRow}: ${xAttr.original_name}=${fmtNum(pt.x)}, ${yAttr.original_name}=${fmtNum(pt.y)}${shapeAttr ? ` (${shapeAttr.original_name}=${pt.shapeKey})` : ""}`;
-      appendShapeMarker(svg, shapeKind, sx(pt.x), sy(pt.y), 4.5, info, () => {
+      const info = `Row ${pt.sourceRow}: ${xAttr.original_name}=${fmtNum(pt.rawX)}, ${yAttr.original_name}=${fmtNum(pt.rawY)}${shapeAttr ? ` (${shapeAttr.original_name}=${pt.shapeKey})` : ""}`;
+      appendShapeMarker(svg, shapeKind, sx(pt.x), sy(pt.y), markerRadius, info, () => {
         el.assocReadout.textContent = info;
       });
     }
 
-    // Legend strip in top-right when stratified by marker shape.
     if (shapeAttr && shapeOrder.length > 0) {
       const legendText = shapeOrder
         .slice(0, 4)
@@ -989,50 +1432,114 @@
 
     el.assocSvgHost.appendChild(svg);
 
+    const logNote = excludedNonPos > 0 ? ` · ${excludedNonPos} <=0 excluded for log` : "";
+    const rhoStr =
+      spearmanRho !== null && spearmanRho !== undefined ? ` · Spearman ρ=${spearmanRho.toFixed(3)}` : "";
     const statsSummary = fitOk
-      ? `n=${points.length} paired (${excluded} NULL excluded) · Pearson r=${pearsonR.toFixed(3)} · OLS slope=${fmtNum(slope)}, intercept=${fmtNum(intercept)}`
-      : `n=${points.length} paired (${excluded} NULL excluded) · Linear fit withheld (constant axis or n < 3)`;
+      ? `n=${nPairedDisplay} paired (${nExcludedDisplay} NULL excluded${logNote}) · Pearson r=${pearsonR.toFixed(3)}${rhoStr} · OLS slope=${fmtNum(slope)}`
+      : `n=${nPairedDisplay} paired (${nExcludedDisplay} NULL excluded${logNote}) · Linear fit withheld (constant axis or n < 3)`;
     el.assocFigcaption.textContent = statsSummary;
     el.assocReadout.textContent = statsSummary;
 
-    // Semantic summary table alternative.
-    renderKeyValueSummaryTable(el.assocSummaryTable, [
-      ["X Attribute", formatAttrLabel(xAttr)],
-      ["Y Attribute", formatAttrLabel(yAttr)],
-      ["Paired Valid Points (n)", String(points.length)],
-      ["Excluded Missing / NULL", String(excluded)],
-      ["Pearson r", fitOk ? pearsonR.toFixed(4) : "Withheld"],
-      ["OLS Slope", fitOk ? fmtNum(slope) : "Withheld"],
-      ["OLS Intercept", fitOk ? fmtNum(intercept) : "Withheld"],
-    ]);
+    const tablePairs = [
+      ["X Attribute", xAxisTitle],
+      ["Y Attribute", yAxisTitle],
+      ["Paired Valid Points (n)", String(nPairedDisplay)],
+      ["Excluded Missing / NULL", String(nExcludedDisplay)],
+      ["Pearson r", fitOk && pearsonR !== null ? pearsonR.toFixed(4) : "Withheld"],
+      ["Spearman ρ", fitOk && spearmanRho !== null ? spearmanRho.toFixed(4) : "Withheld"],
+      ["OLS Slope", fitOk && slope !== null ? fmtNum(slope) : "Withheld"],
+      ["OLS Intercept", fitOk && intercept !== null ? fmtNum(intercept) : "Withheld"],
+    ];
+    if (excludedNonPos > 0) {
+      tablePairs.push(["Excluded <= 0 (Log Scale)", String(excludedNonPos)]);
+    }
+    renderKeyValueSummaryTable(el.assocSummaryTable, tablePairs);
   }
 
   function renderGroupedStripSvg(rows, groupAttr, measureAttr) {
     const W = 760;
     const H = 390;
-    const m = { top: 28, right: 32, bottom: 64, left: 78 };
+    const m = { top: 28, right: 32, bottom: 68, left: 78 };
     const plotW = W - m.left - m.right;
     const plotH = H - m.top - m.bottom;
 
-    const groupsMap = new Map();
-    let excluded = 0;
-    const allVals = [];
+    const serverMatch = (state.visibility.grouped_associations || []).find(
+      (g) => g.group_col === groupAttr.column_name && g.measure_col === measureAttr.column_name
+    );
+
+    const sampleBuckets = new Map();
+    let sampleExcluded = 0;
+    const sampleVals = [];
 
     for (const row of rows) {
       const gRaw = row[groupAttr.column_name];
       const yRaw = row[measureAttr.column_name];
       if (gRaw === null || gRaw === undefined || typeof yRaw !== "number" || !Number.isFinite(yRaw)) {
-        excluded += 1;
+        sampleExcluded += 1;
         continue;
       }
       const gKey = String(gRaw);
-      if (!groupsMap.has(gKey)) groupsMap.set(gKey, []);
-      groupsMap.get(gKey).push({ val: yRaw, sourceRow: row._lb_source_row ?? "?" });
-      allVals.push(yRaw);
+      if (!sampleBuckets.has(gKey)) sampleBuckets.set(gKey, []);
+      sampleBuckets.get(gKey).push({ val: yRaw, sourceRow: row._lb_source_row ?? "?" });
+      sampleVals.push(yRaw);
     }
 
-    const groupNames = Array.from(groupsMap.keys()).sort().slice(0, 12);
-    if (groupNames.length === 0 || allVals.length === 0) {
+    let summaryRows = [];
+    let totalGroups = 0;
+    let groupsTruncated = false;
+    let nValidTotal = sampleVals.length;
+    let nExcludedTotal = sampleExcluded;
+    let etaSquared = null;
+
+    if (serverMatch && serverMatch.groups && serverMatch.groups.length > 0) {
+      summaryRows = serverMatch.groups.map((g) => ({
+        group: g.group,
+        n: g.n,
+        mean: g.mean,
+        sd: g.sd,
+        median: g.median,
+        min: g.min,
+        max: g.max,
+      }));
+      totalGroups = serverMatch.total_groups || summaryRows.length;
+      groupsTruncated = Boolean(serverMatch.groups_truncated);
+      nValidTotal = serverMatch.n_valid;
+      nExcludedTotal = serverMatch.n_excluded_null;
+      etaSquared = serverMatch.eta_squared;
+    } else {
+      const entries = Array.from(sampleBuckets.entries());
+      totalGroups = entries.length;
+      groupsTruncated = totalGroups > MAX_GROUPS_SHOWN;
+      const ordered = groupsTruncated
+        ? entries
+            .sort((a, b) => b[1].length - a[1].length || naturalCompare(a[0], b[0]))
+            .slice(0, MAX_GROUPS_SHOWN)
+        : entries.sort((a, b) => naturalCompare(a[0], b[0]));
+
+      summaryRows = ordered.map(([gName, list]) => {
+        const vals = list.map((e) => e.val);
+        const mean = vals.reduce((a, b) => a + b, 0) / vals.length;
+        const sd =
+          vals.length >= 2
+            ? Math.sqrt(vals.reduce((acc, v) => acc + (v - mean) ** 2, 0) / (vals.length - 1))
+            : 0;
+        const sorted = [...vals].sort((a, b) => a - b);
+        const mid = Math.floor(sorted.length / 2);
+        const median = sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+        return {
+          group: gName,
+          n: vals.length,
+          mean,
+          sd,
+          median,
+          min: sorted[0],
+          max: sorted[sorted.length - 1],
+        };
+      });
+    }
+
+    if (summaryRows.length === 0) {
       const p = document.createElement("p");
       p.className = "empty-inline";
       p.textContent = `No valid numeric values for ${measureAttr.original_name} grouped by ${groupAttr.original_name}.`;
@@ -1041,9 +1548,11 @@
       return;
     }
 
-    const yScale = computeTicks(Math.min(...allVals), Math.max(...allVals), 5);
+    const minY = Math.min(...summaryRows.map((r) => r.min));
+    const maxY = Math.max(...summaryRows.map((r) => r.max));
+    const yScale = computeTicks(minY, maxY, 5);
     const sy = (v) => m.top + plotH - ((v - yScale.min) / (yScale.max - yScale.min)) * plotH;
-    const laneW = plotW / groupNames.length;
+    const laneW = plotW / summaryRows.length;
 
     const svg = svgEl("svg", {
       viewBox: `0 0 ${W} ${H}`,
@@ -1054,11 +1563,10 @@
       svgEl(
         "title",
         { id: "assoc-svg-title" },
-        `Grouped distribution of ${formatAttrLabel(measureAttr)} across ${groupAttr.original_name} (${allVals.length} observations)`
+        `Grouped distribution of ${formatAttrLabel(measureAttr)} across ${groupAttr.original_name} (${nValidTotal} observations)`
       )
     );
 
-    // Clean L-axis spines ONLY.
     svg.appendChild(
       svgEl("line", {
         x1: m.left,
@@ -1137,37 +1645,32 @@
       )
     );
 
-    const summaryRows = [];
-    const jitterWidth = Math.min(26, laneW * 0.24);
-    const pointCenterShift = state.showOverlay ? -Math.min(14, laneW * 0.14) : 0;
-    const summaryCenterShift = Math.min(16, laneW * 0.16);
+    if (groupsTruncated) {
+      svg.appendChild(
+        svgEl(
+          "text",
+          {
+            x: m.left + plotW,
+            y: 16,
+            "text-anchor": "end",
+            "font-size": "11",
+            "font-weight": "700",
+            fill: "var(--ink)",
+          },
+          `Showing top ${summaryRows.length} of ${totalGroups} groups`
+        )
+      );
+    }
 
-    groupNames.forEach((gName, gIdx) => {
-      const entries = groupsMap.get(gName);
-      const vals = entries.map((e) => e.val);
+    const jitterWidth = Math.min(24, laneW * 0.28);
+    const pointCenterShift = state.showOverlay ? -Math.min(12, laneW * 0.14) : 0;
+    const summaryCenterShift = Math.min(14, laneW * 0.16);
+    const maxLabelLen = summaryRows.length >= 8 ? 9 : 14;
+
+    summaryRows.forEach((rowSummary, gIdx) => {
+      const gName = rowSummary.group;
       const laneCenter = m.left + laneW * (gIdx + 0.5);
 
-      const mean = vals.reduce((a, b) => a + b, 0) / vals.length;
-      const sd =
-        vals.length >= 2
-          ? Math.sqrt(vals.reduce((acc, v) => acc + (v - mean) ** 2, 0) / (vals.length - 1))
-          : 0;
-      const sorted = [...vals].sort((a, b) => a - b);
-      const mid = Math.floor(sorted.length / 2);
-      const median =
-        sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
-
-      summaryRows.push({
-        group: gName,
-        n: vals.length,
-        mean,
-        sd,
-        median,
-        min: sorted[0],
-        max: sorted[sorted.length - 1],
-      });
-
-      // X tick & group label with sample count.
       svg.appendChild(
         svgEl("line", {
           x1: laneCenter,
@@ -1178,7 +1681,8 @@
           "stroke-width": "1.5",
         })
       );
-      const shortName = gName.length > 15 ? `${gName.slice(0, 14)}…` : gName;
+      const shortName =
+        gName.length > maxLabelLen ? `${gName.slice(0, maxLabelLen - 1)}…` : gName;
       svg.appendChild(
         svgEl(
           "text",
@@ -1186,7 +1690,7 @@
             x: laneCenter,
             y: m.top + plotH + 22,
             "text-anchor": "middle",
-            "font-size": "11",
+            "font-size": "10.5",
             "font-weight": "700",
             fill: "var(--ink)",
           },
@@ -1203,29 +1707,33 @@
             "font-size": "10",
             fill: "var(--ink-muted)",
           },
-          `n=${vals.length}`
+          `n=${rowSummary.n}`
         )
       );
 
-      // Deterministic horizontal spread for individual observations (no random overlap).
-      entries.forEach((entry, idx) => {
-        const frac = entries.length === 1 ? 0 : ((idx % 5) - 2) / 2;
+      // Deterministic smooth quasirandom spread (golden-ratio sequence) capped per group.
+      const entries = sampleBuckets.get(gName) || [];
+      const stride = entries.length > MAX_POINTS_PER_GROUP ? entries.length / MAX_POINTS_PER_GROUP : 1;
+      let plottedIdx = 0;
+      for (let i = 0; i < entries.length; i += stride) {
+        const entry = entries[Math.floor(i)];
+        const frac = entries.length === 1 ? 0 : (((plottedIdx * 0.6180339887) % 1) - 0.5) * 2;
+        plottedIdx += 1;
         const px = laneCenter + pointCenterShift + frac * (jitterWidth / 2);
         const py = sy(entry.val);
         const info = `${groupAttr.original_name}=${gName} · Row ${entry.sourceRow}: ${formatAttrLabel(measureAttr)}=${fmtNum(entry.val)}`;
-        appendShapeMarker(svg, "circle-solid", px, py, 3.8, info, () => {
+        appendShapeMarker(svg, "circle-solid", px, py, 3.4, info, () => {
           el.assocReadout.textContent = info;
         });
-      });
+      }
 
-      // Offset Mean horizontal bar + ±1 SD whisker (clearly separated from points).
       if (state.showOverlay) {
         const sxPos = laneCenter + summaryCenterShift;
-        const yMean = sy(mean);
-        const yHi = sy(Math.min(yScale.max, mean + sd));
-        const yLo = sy(Math.max(yScale.min, mean - sd));
+        const yMean = sy(rowSummary.mean);
+        const yHi = sy(Math.min(yScale.max, rowSummary.mean + rowSummary.sd));
+        const yLo = sy(Math.max(yScale.min, rowSummary.mean - rowSummary.sd));
 
-        if (sd > 0) {
+        if (rowSummary.sd > 0) {
           svg.appendChild(
             svgEl("line", {
               x1: sxPos,
@@ -1238,9 +1746,9 @@
           );
           svg.appendChild(
             svgEl("line", {
-              x1: sxPos - 6,
+              x1: sxPos - 5,
               y1: yHi,
-              x2: sxPos + 6,
+              x2: sxPos + 5,
               y2: yHi,
               stroke: "var(--ink)",
               "stroke-width": "2",
@@ -1248,9 +1756,9 @@
           );
           svg.appendChild(
             svgEl("line", {
-              x1: sxPos - 6,
+              x1: sxPos - 5,
               y1: yLo,
-              x2: sxPos + 6,
+              x2: sxPos + 5,
               y2: yLo,
               stroke: "var(--ink)",
               "stroke-width": "2",
@@ -1259,9 +1767,9 @@
         }
         svg.appendChild(
           svgEl("line", {
-            x1: sxPos - 10,
+            x1: sxPos - 9,
             y1: yMean,
-            x2: sxPos + 10,
+            x2: sxPos + 9,
             y2: yMean,
             stroke: "var(--ink)",
             "stroke-width": "3.2",
@@ -1272,13 +1780,16 @@
 
     el.assocSvgHost.appendChild(svg);
 
-    const caption = `${allVals.length} valid points across ${groupNames.length} groups (${excluded} NULL excluded). Individual points (●) offset beside Mean bar ± 1 SD whisker.`;
-    el.assocFigcaption.textContent = caption;
+    const groupScope = groupsTruncated
+      ? `Showing top ${summaryRows.length} of ${totalGroups} groups by count`
+      : `${summaryRows.length} groups`;
+    const etaNote = etaSquared !== null ? ` · η²=${etaSquared.toFixed(3)}` : "";
+    el.assocFigcaption.textContent = `${nValidTotal} valid observations (${nExcludedTotal} NULL excluded) · ${groupScope}${etaNote}. Points (●) offset beside Mean ± 1 SD.`;
     el.assocReadout.textContent = summaryRows
+      .slice(0, 6)
       .map((r) => `${r.group}: ${fmtNum(r.mean)} ± ${fmtNum(r.sd)} (n=${r.n})`)
       .join(" | ");
 
-    // Accessible semantic table alternative for grouped summary.
     const thead = document.createElement("thead");
     const hr = document.createElement("tr");
     for (const h of ["Group", "n", "Mean", "Sample SD", "Median", "Min", "Max"]) {
@@ -1315,6 +1826,675 @@
     el.assocSummaryTable.appendChild(tbody);
   }
 
+  // TEMPORAL / TREND SVG MODE
+  function parseTemporalKey(raw, logicalType) {
+    if (raw === null || raw === undefined) return null;
+    if (logicalType === "integer" || logicalType === "float" || typeof raw === "number") {
+      const num = Number(raw);
+      if (!Number.isFinite(num)) return null;
+      return { x: num, label: Number.isInteger(num) ? String(num) : fmtNum(num) };
+    }
+    const text = String(raw).trim();
+    if (!text) return null;
+    const ms = Date.parse(text);
+    if (Number.isNaN(ms)) return null;
+    return { x: ms / 1000, label: text };
+  }
+
+  function renderTemporalTrendSvg(rows, timeAttr, measureAttr, attrMap) {
+    const W = 760;
+    const H = 390;
+    const m = { top: 28, right: 32, bottom: 64, left: 78 };
+    const plotW = W - m.left - m.right;
+    const plotH = H - m.top - m.bottom;
+
+    const groupAttr = state.assocShape ? attrMap.get(state.assocShape) : null;
+    const serverMatch =
+      !groupAttr
+        ? (state.visibility.temporal_associations || []).find(
+            (t) => t.time_col === timeAttr.column_name && t.measure_col === measureAttr.column_name
+          )
+        : null;
+
+    // Build series: either 1 overall series (from full-dataset serverMatch) or up to 4 stratified series.
+    const seriesList = [];
+    let allX = [];
+    let allY = [];
+    let nValid = 0;
+    let nExcluded = 0;
+    let trendRho = serverMatch ? serverMatch.trend_rho : null;
+
+    if (serverMatch && serverMatch.points && serverMatch.points.length >= 2) {
+      seriesList.push({
+        name: "Overall Mean",
+        points: serverMatch.points,
+      });
+      nValid = serverMatch.n_valid;
+      nExcluded = serverMatch.n_excluded_null;
+      for (const p of serverMatch.points) {
+        allX.push(p.x);
+        allY.push(p.mean);
+      }
+    } else {
+      const bySeries = new Map();
+      const flatX = [];
+      const flatY = [];
+      for (const row of rows) {
+        const pt = parseTemporalKey(row[timeAttr.column_name], timeAttr.logical_type);
+        const yRaw = row[measureAttr.column_name];
+        if (!pt || typeof yRaw !== "number" || !Number.isFinite(yRaw)) {
+          nExcluded += 1;
+          continue;
+        }
+        const sKey =
+          groupAttr && row[groupAttr.column_name] !== null && row[groupAttr.column_name] !== undefined
+            ? String(row[groupAttr.column_name])
+            : "Overall Mean";
+        if (!bySeries.has(sKey)) bySeries.set(sKey, new Map());
+        const tMap = bySeries.get(sKey);
+        if (!tMap.has(pt.x)) tMap.set(pt.x, { label: pt.label, vals: [] });
+        tMap.get(pt.x).vals.push(yRaw);
+        flatX.push(pt.x);
+        flatY.push(yRaw);
+        nValid += 1;
+      }
+
+      trendRho = computeSpearmanRho(flatX, flatY);
+      const sortedSeriesNames = Array.from(bySeries.keys()).sort(naturalCompare).slice(0, 4);
+      for (const sName of sortedSeriesNames) {
+        const tMap = bySeries.get(sName);
+        const pts = Array.from(tMap.entries())
+          .sort((a, b) => a[0] - b[0])
+          .map(([xNum, info]) => {
+            const mean = info.vals.reduce((a, b) => a + b, 0) / info.vals.length;
+            const sd =
+              info.vals.length >= 2
+                ? Math.sqrt(
+                    info.vals.reduce((acc, v) => acc + (v - mean) ** 2, 0) / (info.vals.length - 1)
+                  )
+                : 0;
+            return { x: xNum, x_label: info.label, n: info.vals.length, mean, sd };
+          });
+        if (pts.length >= 2) {
+          seriesList.push({ name: sName, points: pts });
+          for (const p of pts) {
+            allX.push(p.x);
+            allY.push(p.mean);
+          }
+        }
+      }
+    }
+
+    if (seriesList.length === 0 || allX.length < 2) {
+      const p = document.createElement("p");
+      p.className = "empty-inline";
+      p.textContent = `Need at least 2 ordered timepoints for ${timeAttr.original_name} vs ${measureAttr.original_name}.`;
+      el.assocSvgHost.appendChild(p);
+      el.assocFigcaption.textContent = "";
+      return;
+    }
+
+    // Collect observation points if overlay checked (for overall mode).
+    const obsPoints = [];
+    if (state.showOverlay && !groupAttr) {
+      for (const row of rows) {
+        const pt = parseTemporalKey(row[timeAttr.column_name], timeAttr.logical_type);
+        const yRaw = row[measureAttr.column_name];
+        if (!pt || typeof yRaw !== "number" || !Number.isFinite(yRaw)) continue;
+        obsPoints.push({ x: pt.x, label: pt.label, y: yRaw, sourceRow: row._lb_source_row ?? "?" });
+        allY.push(yRaw);
+      }
+    }
+
+    const minX = Math.min(...allX);
+    const maxX = Math.max(...allX);
+    const yScale = computeTicks(Math.min(...allY), Math.max(...allY), 5);
+    const sx = (v) =>
+      maxX === minX ? m.left + plotW / 2 : m.left + ((v - minX) / (maxX - minX)) * plotW;
+    const sy = (v) => m.top + plotH - ((v - yScale.min) / (yScale.max - yScale.min)) * plotH;
+
+    const svg = svgEl("svg", {
+      viewBox: `0 0 ${W} ${H}`,
+      role: "img",
+      "aria-labelledby": "assoc-svg-title",
+    });
+    svg.appendChild(
+      svgEl(
+        "title",
+        { id: "assoc-svg-title" },
+        `Temporal trend of ${formatAttrLabel(measureAttr)} over ${timeAttr.original_name}`
+      )
+    );
+
+    // Axes.
+    svg.appendChild(
+      svgEl("line", {
+        x1: m.left,
+        y1: m.top,
+        x2: m.left,
+        y2: m.top + plotH,
+        stroke: "var(--ink)",
+        "stroke-width": "1.75",
+      })
+    );
+    svg.appendChild(
+      svgEl("line", {
+        x1: m.left,
+        y1: m.top + plotH,
+        x2: m.left + plotW,
+        y2: m.top + plotH,
+        stroke: "var(--ink)",
+        "stroke-width": "1.75",
+      })
+    );
+
+    // X ticks sampled cleanly from unique ordered timepoints.
+    const uniqueXMap = new Map();
+    for (const s of seriesList) {
+      for (const p of s.points) {
+        if (!uniqueXMap.has(p.x)) uniqueXMap.set(p.x, p.x_label);
+      }
+    }
+    const orderedTicks = Array.from(uniqueXMap.entries()).sort((a, b) => a[0] - b[0]);
+    const maxXTicks = 6;
+    const tickStride =
+      orderedTicks.length > maxXTicks ? (orderedTicks.length - 1) / (maxXTicks - 1) : 1;
+    const pickedTickIdx = new Set();
+    for (let k = 0; k < Math.min(orderedTicks.length, maxXTicks); k += 1) {
+      pickedTickIdx.add(Math.round(k * tickStride));
+    }
+    for (const idx of pickedTickIdx) {
+      const [xv, xl] = orderedTicks[idx];
+      const px = sx(xv);
+      svg.appendChild(
+        svgEl("line", {
+          x1: px,
+          y1: m.top + plotH,
+          x2: px,
+          y2: m.top + plotH + 6,
+          stroke: "var(--ink)",
+          "stroke-width": "1.5",
+        })
+      );
+      const shortLbl = xl.length > 10 ? xl.slice(0, 10) : xl;
+      svg.appendChild(
+        svgEl(
+          "text",
+          {
+            x: px,
+            y: m.top + plotH + 22,
+            "text-anchor": "middle",
+            "font-size": "10.5",
+            fill: "var(--ink)",
+          },
+          shortLbl
+        )
+      );
+    }
+
+    for (const tv of yScale.ticks) {
+      const py = sy(tv);
+      svg.appendChild(
+        svgEl("line", {
+          x1: m.left - 6,
+          y1: py,
+          x2: m.left,
+          y2: py,
+          stroke: "var(--ink)",
+          "stroke-width": "1.5",
+        })
+      );
+      svg.appendChild(
+        svgEl(
+          "text",
+          {
+            x: m.left - 11,
+            y: py + 4,
+            "text-anchor": "end",
+            "font-size": "11",
+            fill: "var(--ink)",
+          },
+          fmtNum(tv)
+        )
+      );
+    }
+
+    svg.appendChild(
+      svgEl(
+        "text",
+        {
+          x: m.left + plotW / 2,
+          y: H - 12,
+          "text-anchor": "middle",
+          "font-size": "12",
+          "font-weight": "700",
+          fill: "var(--ink)",
+        },
+        timeAttr.original_name
+      )
+    );
+    svg.appendChild(
+      svgEl(
+        "text",
+        {
+          x: 18,
+          y: m.top + plotH / 2,
+          "text-anchor": "middle",
+          "font-size": "12",
+          "font-weight": "700",
+          fill: "var(--ink)",
+          transform: `rotate(-90 18 ${m.top + plotH / 2})`,
+        },
+        formatAttrLabel(measureAttr)
+      )
+    );
+
+    // Optional individual background observations (small hollow dots).
+    if (obsPoints.length > 0) {
+      const stride = obsPoints.length > 400 ? obsPoints.length / 400 : 1;
+      for (let i = 0; i < obsPoints.length; i += stride) {
+        const pt = obsPoints[Math.floor(i)];
+        svg.appendChild(
+          svgEl("circle", {
+            cx: sx(pt.x),
+            cy: sy(pt.y),
+            r: 2.3,
+            fill: "var(--surface)",
+            stroke: "var(--border-subtle)",
+            "stroke-width": "1",
+          })
+        );
+      }
+    }
+
+    // Draw trend lines + mean markers for each series.
+    seriesList.forEach((s, sIdx) => {
+      const polylinePts = s.points.map((p) => `${sx(p.x)},${sy(p.mean)}`).join(" ");
+      const dash = LINE_DASHES[sIdx % LINE_DASHES.length];
+      svg.appendChild(
+        svgEl("polyline", {
+          points: polylinePts,
+          fill: "none",
+          stroke: "var(--ink)",
+          "stroke-width": "2.25",
+          "stroke-dasharray": dash || null,
+        })
+      );
+      const shapeKind = SHAPE_KINDS[sIdx % SHAPE_KINDS.length];
+      for (const p of s.points) {
+        const info = `${s.name} · ${timeAttr.original_name}=${p.x_label}: mean=${fmtNum(p.mean)} ± ${fmtNum(p.sd)} (n=${p.n})`;
+        appendShapeMarker(svg, shapeKind, sx(p.x), sy(p.mean), 4.5, info, () => {
+          el.assocReadout.textContent = info;
+        });
+      }
+    });
+
+    if (seriesList.length > 1) {
+      const legendText = seriesList
+        .map((s, idx) => `${SHAPE_GLYPHS[idx % SHAPE_GLYPHS.length]} ${s.name}`)
+        .join("   ");
+      svg.appendChild(
+        svgEl(
+          "text",
+          {
+            x: m.left + plotW,
+            y: 16,
+            "text-anchor": "end",
+            "font-size": "11",
+            "font-weight": "700",
+            fill: "var(--ink)",
+          },
+          legendText
+        )
+      );
+    }
+
+    el.assocSvgHost.appendChild(svg);
+
+    const rhoNote =
+      trendRho !== null && trendRho !== undefined ? ` · Spearman trend ρ=${trendRho.toFixed(3)}` : "";
+    el.assocFigcaption.textContent = `${nValid} valid observations across ${orderedTicks.length} ordered timepoints (${nExcluded} NULL excluded)${rhoNote}.`;
+    el.assocReadout.textContent = `${timeAttr.original_name} → ${formatAttrLabel(measureAttr)}${rhoNote}. Hover or focus any timepoint marker.`;
+
+    // Accessible timepoint summary table.
+    const thead = document.createElement("thead");
+    const hr = document.createElement("tr");
+    const headers =
+      seriesList.length > 1
+        ? ["Series", timeAttr.original_name, "n", "Mean", "Sample SD"]
+        : [timeAttr.original_name, "n", "Mean", "Sample SD"];
+    for (const h of headers) {
+      const th = document.createElement("th");
+      th.scope = "col";
+      th.textContent = h;
+      hr.appendChild(th);
+    }
+    thead.appendChild(hr);
+    const tbody = document.createElement("tbody");
+    for (const s of seriesList) {
+      for (const p of s.points) {
+        const tr = document.createElement("tr");
+        const firstLabel = seriesList.length > 1 ? s.name : p.x_label;
+        const th = document.createElement("th");
+        th.scope = "row";
+        th.textContent = firstLabel;
+        tr.appendChild(th);
+        const cells =
+          seriesList.length > 1
+            ? [
+                [timeAttr.original_name, p.x_label],
+                ["n", String(p.n)],
+                ["Mean", fmtNum(p.mean)],
+                ["Sample SD", fmtNum(p.sd)],
+              ]
+            : [
+                ["n", String(p.n)],
+                ["Mean", fmtNum(p.mean)],
+                ["Sample SD", fmtNum(p.sd)],
+              ];
+        for (const [lbl, val] of cells) {
+          const td = document.createElement("td");
+          td.dataset.label = lbl;
+          td.textContent = val;
+          tr.appendChild(td);
+        }
+        tbody.appendChild(tr);
+      }
+    }
+    el.assocSummaryTable.appendChild(thead);
+    el.assocSummaryTable.appendChild(tbody);
+  }
+
+  // CATEGORICAL x CATEGORICAL BREAKDOWN SVG MODE (Pure Monochrome Hatch Patterns)
+  function renderCategoricalBreakdownSvg(rows, rowAttr, colAttr) {
+    const serverMatch = (state.visibility.categorical_associations || []).find(
+      (c) => c.row_col === rowAttr.column_name && c.col_col === colAttr.column_name
+    );
+
+    let colKeys = [];
+    let matrix = [];
+    let nValid = 0;
+    let nExcluded = 0;
+    let cramersV = null;
+    let rowsTrunc = false;
+    let colsTrunc = false;
+    let totalRowGroups = 0;
+    let totalColGroups = 0;
+
+    if (serverMatch) {
+      colKeys = serverMatch.col_keys;
+      matrix = serverMatch.matrix;
+      nValid = serverMatch.n_valid;
+      nExcluded = serverMatch.n_excluded_null;
+      cramersV = serverMatch.cramers_v;
+      rowsTrunc = serverMatch.rows_truncated;
+      colsTrunc = serverMatch.cols_truncated;
+      totalRowGroups = serverMatch.total_row_groups;
+      totalColGroups = serverMatch.total_col_groups;
+    } else {
+      const pairCounts = new Map();
+      const rowTotals = new Map();
+      const colTotals = new Map();
+      for (const row of rows) {
+        const va = row[rowAttr.column_name];
+        const vb = row[colAttr.column_name];
+        if (va === null || va === undefined || vb === null || vb === undefined) {
+          nExcluded += 1;
+          continue;
+        }
+        const sa = String(va);
+        const sb = String(vb);
+        nValid += 1;
+        const pk = `${sa}\u0000${sb}`;
+        pairCounts.set(pk, (pairCounts.get(pk) || 0) + 1);
+        rowTotals.set(sa, (rowTotals.get(sa) || 0) + 1);
+        colTotals.set(sb, (colTotals.get(sb) || 0) + 1);
+      }
+      totalRowGroups = rowTotals.size;
+      totalColGroups = colTotals.size;
+      const topRows = Array.from(rowTotals.entries())
+        .sort((a, b) => b[1] - a[1] || naturalCompare(a[0], b[0]))
+        .slice(0, 8);
+      colKeys = Array.from(colTotals.entries())
+        .sort((a, b) => b[1] - a[1] || naturalCompare(a[0], b[0]))
+        .slice(0, 6)
+        .map(([k]) => k);
+      rowsTrunc = totalRowGroups > topRows.length;
+      colsTrunc = totalColGroups > colKeys.length;
+      matrix = topRows.map(([rk, tot]) => {
+        const counts = {};
+        for (const ck of colKeys) {
+          counts[ck] = pairCounts.get(`${rk}\u0000${ck}`) || 0;
+        }
+        return { row: rk, total: tot, counts };
+      });
+    }
+
+    if (matrix.length === 0 || colKeys.length === 0) {
+      const p = document.createElement("p");
+      p.className = "empty-inline";
+      p.textContent = `No paired categorical observations for ${rowAttr.original_name} × ${colAttr.original_name}.`;
+      el.assocSvgHost.appendChild(p);
+      el.assocFigcaption.textContent = "";
+      return;
+    }
+
+    const W = 760;
+    const rowH = 38;
+    const topPad = 42;
+    const labelW = 150;
+    const rightPad = 86;
+    const plotW = W - labelW - rightPad;
+    const H = Math.max(180, topPad + matrix.length * rowH + 28);
+
+    const svg = svgEl("svg", {
+      viewBox: `0 0 ${W} ${H}`,
+      role: "img",
+      "aria-labelledby": "assoc-svg-title",
+    });
+    svg.appendChild(
+      svgEl(
+        "title",
+        { id: "assoc-svg-title" },
+        `Categorical breakdown of ${rowAttr.original_name} by ${colAttr.original_name}`
+      )
+    );
+
+    // Pure monochrome SVG fill patterns for stacked segments.
+    const defs = svgEl("defs");
+    const pDiag = svgEl("pattern", {
+      id: "pat-diag",
+      width: 8,
+      height: 8,
+      patternUnits: "userSpaceOnUse",
+    });
+    pDiag.appendChild(svgEl("rect", { width: 8, height: 8, fill: "var(--surface)" }));
+    pDiag.appendChild(
+      svgEl("path", { d: "M-2,2 l4,-4 M0,8 l8,-8 M6,10 l4,-4", stroke: "var(--ink)", "stroke-width": 1.6 })
+    );
+    defs.appendChild(pDiag);
+
+    const pDots = svgEl("pattern", {
+      id: "pat-dots",
+      width: 6,
+      height: 6,
+      patternUnits: "userSpaceOnUse",
+    });
+    pDots.appendChild(svgEl("rect", { width: 6, height: 6, fill: "var(--surface)" }));
+    pDots.appendChild(svgEl("circle", { cx: 3, cy: 3, r: 1.4, fill: "var(--ink)" }));
+    defs.appendChild(pDots);
+
+    const pCross = svgEl("pattern", {
+      id: "pat-cross",
+      width: 8,
+      height: 8,
+      patternUnits: "userSpaceOnUse",
+    });
+    pCross.appendChild(svgEl("rect", { width: 8, height: 8, fill: "var(--surface)" }));
+    pCross.appendChild(
+      svgEl("path", { d: "M0,4 L8,4 M4,0 L4,8", stroke: "var(--ink)", "stroke-width": 1.3 })
+    );
+    defs.appendChild(pCross);
+
+    const pHoriz = svgEl("pattern", {
+      id: "pat-horiz",
+      width: 6,
+      height: 6,
+      patternUnits: "userSpaceOnUse",
+    });
+    pHoriz.appendChild(svgEl("rect", { width: 6, height: 6, fill: "var(--surface)" }));
+    pHoriz.appendChild(svgEl("line", { x1: 0, y1: 3, x2: 6, y2: 3, stroke: "var(--ink)", "stroke-width": 1.6 }));
+    defs.appendChild(pHoriz);
+    svg.appendChild(defs);
+
+    const fills = [
+      "var(--ink)",
+      "url(#pat-diag)",
+      "var(--surface)",
+      "url(#pat-dots)",
+      "url(#pat-cross)",
+      "url(#pat-horiz)",
+    ];
+
+    // Legend bar across top.
+    let legX = labelW;
+    colKeys.forEach((ck, idx) => {
+      const fill = fills[idx % fills.length];
+      svg.appendChild(
+        svgEl("rect", {
+          x: legX,
+          y: 12,
+          width: 12,
+          height: 12,
+          fill,
+          stroke: "var(--ink)",
+          "stroke-width": "1.25",
+        })
+      );
+      const shortCk = ck.length > 11 ? `${ck.slice(0, 10)}…` : ck;
+      svg.appendChild(
+        svgEl(
+          "text",
+          {
+            x: legX + 16,
+            y: 22,
+            "font-size": "10.5",
+            "font-weight": "700",
+            fill: "var(--ink)",
+          },
+          shortCk
+        )
+      );
+      legX += Math.max(82, shortCk.length * 7 + 28);
+    });
+
+    const maxRowTotal = Math.max(...matrix.map((r) => r.total), 1);
+    matrix.forEach((rowObj, rIdx) => {
+      const y = topPad + rIdx * rowH;
+      const shortR = rowObj.row.length > 18 ? `${rowObj.row.slice(0, 17)}…` : rowObj.row;
+      svg.appendChild(
+        svgEl(
+          "text",
+          {
+            x: labelW - 10,
+            y: y + 16,
+            "text-anchor": "end",
+            "font-size": "11",
+            "font-weight": "700",
+            fill: "var(--ink)",
+          },
+          shortR
+        )
+      );
+
+      let cursorX = labelW;
+      const totalBarW = (rowObj.total / maxRowTotal) * plotW;
+      colKeys.forEach((ck, cIdx) => {
+        const cnt = rowObj.counts[ck] || 0;
+        if (cnt <= 0) return;
+        const segW = Math.max(2, (cnt / rowObj.total) * totalBarW);
+        const rect = svgEl("rect", {
+          x: cursorX,
+          y: y + 2,
+          width: segW,
+          height: 20,
+          fill: fills[cIdx % fills.length],
+          stroke: "var(--ink)",
+          "stroke-width": "1.25",
+        });
+        const pct = Math.round((cnt / rowObj.total) * 100);
+        const info = `${rowAttr.original_name}=${rowObj.row}, ${colAttr.original_name}=${ck}: ${cnt} (${pct}% of row)`;
+        rect.setAttribute("tabindex", "0");
+        rect.setAttribute("role", "img");
+        rect.setAttribute("aria-label", info);
+        rect.addEventListener("mouseenter", () => {
+          el.assocReadout.textContent = info;
+        });
+        rect.addEventListener("focus", () => {
+          el.assocReadout.textContent = info;
+        });
+        svg.appendChild(rect);
+        cursorX += segW;
+      });
+
+      svg.appendChild(
+        svgEl(
+          "text",
+          {
+            x: cursorX + 8,
+            y: y + 16,
+            "font-size": "10.5",
+            "font-weight": "700",
+            fill: "var(--ink)",
+          },
+          `n=${rowObj.total}`
+        )
+      );
+    });
+
+    el.assocSvgHost.appendChild(svg);
+
+    const vNote = cramersV !== null ? ` · Cramér's V=${cramersV.toFixed(3)}` : "";
+    const truncNote =
+      rowsTrunc || colsTrunc
+        ? ` · Showing top ${matrix.length}/${totalRowGroups} rows × ${colKeys.length}/${totalColGroups} cols`
+        : "";
+    el.assocFigcaption.textContent = `${nValid} paired observations (${nExcluded} NULL excluded)${vNote}${truncNote}.`;
+    el.assocReadout.textContent = `${rowAttr.original_name} × ${colAttr.original_name}${vNote}. Hover or focus any bar segment.`;
+
+    // Contingency table alternative.
+    const thead = document.createElement("thead");
+    const hr = document.createElement("tr");
+    for (const h of [rowAttr.original_name, ...colKeys, "Row Total"]) {
+      const th = document.createElement("th");
+      th.scope = "col";
+      th.textContent = h;
+      hr.appendChild(th);
+    }
+    thead.appendChild(hr);
+    const tbody = document.createElement("tbody");
+    for (const rowObj of matrix) {
+      const tr = document.createElement("tr");
+      const th = document.createElement("th");
+      th.scope = "row";
+      th.textContent = rowObj.row;
+      tr.appendChild(th);
+      for (const ck of colKeys) {
+        const td = document.createElement("td");
+        td.dataset.label = ck;
+        td.textContent = String(rowObj.counts[ck] || 0);
+        tr.appendChild(td);
+      }
+      const tdTot = document.createElement("td");
+      tdTot.dataset.label = "Row Total";
+      tdTot.textContent = String(rowObj.total);
+      tr.appendChild(tdTot);
+      tbody.appendChild(tr);
+    }
+    el.assocSummaryTable.appendChild(thead);
+    el.assocSummaryTable.appendChild(tbody);
+  }
+
   function renderKeyValueSummaryTable(tableEl, pairs) {
     const thead = document.createElement("thead");
     const hr = document.createElement("tr");
@@ -1345,8 +2525,6 @@
   // GRAPH B: ATTRIBUTE DISTRIBUTION & ZERO/NULL INTEGRITY
   function renderDistributionCard() {
     clearNode(el.distSvgHost);
-    clearNode(el.distWarnings);
-    el.distWarnings.hidden = true;
     if (!state.visibility) return;
 
     const desc = state.visibility.descriptor;
@@ -1361,34 +2539,22 @@
     el.kpiZero.textContent = String(attr.n_zero);
     el.kpiNull.textContent = String(attr.n_null);
 
-    if (attr.coercion_warnings && attr.coercion_warnings.length > 0) {
-      el.distWarnings.hidden = false;
-      const title = document.createElement("strong");
-      title.textContent = "[!] INTEGRITY NOTE (PRESERVED WITHOUT SILENT MUTATION):";
-      el.distWarnings.appendChild(title);
-      for (const w of attr.coercion_warnings) {
-        const p = document.createElement("span");
-        p.textContent = `• ${w}`;
-        el.distWarnings.appendChild(p);
-      }
-    }
+    const serverHist = (state.visibility.histograms || {})[attr.column_name];
+    const summary = attr.numeric_summary || attr.censored_numeric_summary || null;
 
-    if (attr.numeric_summary && (attr.logical_type === "integer" || attr.logical_type === "float")) {
-      renderNumericHistogramSvg(attr, rows);
+    if (serverHist && serverHist.bins && serverHist.bins.length > 0) {
+      renderServerHistogramSvg(attr, serverHist, summary);
+    } else if (summary) {
+      renderNumericHistogramFallbackSvg(attr, rows, summary);
     } else {
       renderCategoryBarsSvg(attr);
     }
   }
 
-  function renderNumericHistogramSvg(attr, rows) {
-    const vals = [];
-    for (const r of rows) {
-      const v = r[attr.column_name];
-      if (typeof v === "number" && Number.isFinite(v)) vals.push(v);
-    }
+  function renderServerHistogramSvg(attr, hist, summaryObj) {
     const W = 540;
-    const H = 250;
-    const m = { top: 24, right: 20, bottom: 48, left: 48 };
+    const H = 260;
+    const m = { top: 26, right: 20, bottom: 54, left: 48 };
     const plotW = W - m.left - m.right;
     const plotH = H - m.top - m.bottom;
 
@@ -1401,24 +2567,10 @@
       svgEl("title", { id: "dist-svg-title" }, `Histogram of ${formatAttrLabel(attr)}`)
     );
 
-    if (vals.length === 0) {
-      el.distSvgHost.appendChild(svg);
-      el.distFigcaption.textContent = "No non-null numeric observations.";
-      return;
-    }
+    const bins = hist.bins;
+    const maxCount = Math.max(...bins.map((b) => b.count), 1);
 
-    const minV = Math.min(...vals);
-    const maxV = Math.max(...vals);
-    const nBins = minV === maxV ? 1 : Math.min(10, Math.max(4, Math.ceil(Math.sqrt(vals.length))));
-    const counts = new Array(nBins).fill(0);
-    const span = maxV - minV || 1;
-    for (const v of vals) {
-      const idx = minV === maxV ? 0 : Math.min(nBins - 1, Math.floor(((v - minV) / span) * nBins));
-      counts[idx] += 1;
-    }
-    const maxCount = Math.max(...counts, 1);
-
-    // Clean L-axis spines.
+    // Crisp L-axis spines.
     svg.appendChild(
       svgEl("line", {
         x1: m.left,
@@ -1440,12 +2592,12 @@
       })
     );
 
-    const stepW = plotW / nBins;
+    const stepW = plotW / bins.length;
     const gap = Math.min(8, stepW * 0.2);
     const barW = Math.max(8, stepW - gap);
 
-    counts.forEach((cnt, i) => {
-      const bh = (cnt / maxCount) * plotH;
+    bins.forEach((bin, i) => {
+      const bh = (bin.count / maxCount) * plotH;
       const bx = m.left + i * stepW + gap / 2;
       const by = m.top + plotH - bh;
       svg.appendChild(
@@ -1459,52 +2611,94 @@
           "stroke-width": "1",
         })
       );
-      if (cnt > 0) {
+      if (bin.count > 0) {
         svg.appendChild(
           svgEl(
             "text",
             {
               x: bx + barW / 2,
-              y: Math.max(12, by - 5),
+              y: Math.max(13, by - 5),
               "text-anchor": "middle",
               "font-size": "10",
               "font-weight": "700",
               fill: "var(--ink)",
             },
-            String(cnt)
+            String(bin.count)
           )
         );
       }
     });
 
-    // X min, median, max labels.
-    const ns = attr.numeric_summary;
-    const xTicks = [
-      [m.left, `min ${fmtNum(ns.min)}`],
-      [m.left + plotW / 2, `med ${fmtNum(ns.median)}`],
-      [m.left + plotW, `max ${fmtNum(ns.max)}`],
-    ];
-    for (const [tx, label] of xTicks) {
-      svg.appendChild(
-        svgEl(
-          "text",
-          {
-            x: tx,
-            y: m.top + plotH + 20,
-            "text-anchor": tx === m.left ? "start" : tx === m.left + plotW ? "end" : "middle",
-            "font-size": "10",
-            fill: "var(--ink)",
-          },
-          label
-        )
-      );
-    }
+    const ns = summaryObj || hist;
+    const minV = hist.min;
+    const maxV = hist.max;
+    const medV = ns.median;
+
+    // Honest true-scaled median marker along the X axis (not pinned to visual midpoint).
+    const medRatio = maxV > minV ? Math.max(0, Math.min(1, (medV - minV) / (maxV - minV))) : 0.5;
+    const medX = m.left + medRatio * plotW;
+    svg.appendChild(
+      svgEl("line", {
+        x1: medX,
+        y1: m.top,
+        x2: medX,
+        y2: m.top + plotH + 6,
+        stroke: "var(--ink)",
+        "stroke-width": "1.75",
+        "stroke-dasharray": "4 3",
+      })
+    );
+
+    svg.appendChild(
+      svgEl(
+        "text",
+        {
+          x: m.left,
+          y: m.top + plotH + 20,
+          "text-anchor": "start",
+          "font-size": "10",
+          fill: "var(--ink)",
+        },
+        `min ${fmtNum(minV)}`
+      )
+    );
+    svg.appendChild(
+      svgEl(
+        "text",
+        {
+          x: m.left + plotW,
+          y: m.top + plotH + 20,
+          "text-anchor": "end",
+          "font-size": "10",
+          fill: "var(--ink)",
+        },
+        `max ${fmtNum(maxV)}`
+      )
+    );
+
+    // Position median label at its true scaled X coordinate (clamped inside bounds).
+    const medLabelX = Math.max(m.left + 44, Math.min(m.left + plotW - 44, medX));
+    svg.appendChild(
+      svgEl(
+        "text",
+        {
+          x: medLabelX,
+          y: m.top + plotH + 34,
+          "text-anchor": "middle",
+          "font-size": "10",
+          "font-weight": "700",
+          fill: "var(--ink)",
+        },
+        `med ${fmtNum(medV)}`
+      )
+    );
+
     svg.appendChild(
       svgEl(
         "text",
         {
           x: m.left + plotW / 2,
-          y: H - 8,
+          y: H - 6,
           "text-anchor": "middle",
           "font-size": "11",
           "font-weight": "700",
@@ -1515,7 +2709,55 @@
     );
 
     el.distSvgHost.appendChild(svg);
-    el.distFigcaption.textContent = `Mean=${fmtNum(ns.mean)}, SD=${fmtNum(ns.stddev)}, IQR=[${fmtNum(ns.p25)}, ${fmtNum(ns.p75)}]`;
+
+    const nCensored = attr.n_censored || hist.n_censored || 0;
+    const censoredNote =
+      hist.is_censored || nCensored > 0
+        ? ` · Censored non-numeric tokens: ${nCensored} (raw TEXT preserved)`
+        : "";
+    el.distFigcaption.textContent = `Mean=${fmtNum(ns.mean)}, SD=${fmtNum(ns.stddev)}, Median=${fmtNum(medV)}, IQR=[${fmtNum(ns.p25)}, ${fmtNum(ns.p75)}]${censoredNote}`;
+  }
+
+  function renderNumericHistogramFallbackSvg(attr, rows, ns) {
+    const vals = [];
+    for (const r of rows) {
+      const v = r[attr.column_name];
+      if (typeof v === "number" && Number.isFinite(v)) vals.push(v);
+    }
+    if (vals.length === 0) {
+      renderCategoryBarsSvg(attr);
+      return;
+    }
+    const minV = Math.min(...vals);
+    const maxV = Math.max(...vals);
+    const nBins = minV === maxV ? 1 : Math.min(10, Math.max(4, Math.ceil(Math.sqrt(vals.length))));
+    const counts = new Array(nBins).fill(0);
+    const span = maxV - minV || 1;
+    for (const v of vals) {
+      const idx = minV === maxV ? 0 : Math.min(nBins - 1, Math.floor(((v - minV) / span) * nBins));
+      counts[idx] += 1;
+    }
+    const bins = counts.map((count, i) => ({
+      start: minV + (i / nBins) * span,
+      end: minV + ((i + 1) / nBins) * span,
+      count,
+    }));
+    renderServerHistogramSvg(
+      attr,
+      {
+        min: minV,
+        max: maxV,
+        median: ns.median,
+        mean: ns.mean,
+        stddev: ns.stddev,
+        p25: ns.p25,
+        p75: ns.p75,
+        n_censored: attr.n_censored || 0,
+        is_censored: Boolean(attr.censored_numeric_summary && !attr.numeric_summary),
+        bins,
+      },
+      ns
+    );
   }
 
   function renderCategoryBarsSvg(attr) {
@@ -1623,7 +2865,6 @@
       row.appendChild(meta);
       row.appendChild(track);
 
-      // On multi-dataset views, surface exact per-source-dataset coverage ratios.
       const covEntry = desc.attribute_coverage && desc.attribute_coverage[attr.column_name];
       if (covEntry && Object.keys(covEntry).length > 1) {
         const sub = document.createElement("div");
@@ -1692,21 +2933,7 @@
   // PANEL 2: ATTRIBUTE SCHEMA TABLE
   function renderSchemaTable(descriptor) {
     clearNode(el.schemaTbody);
-    clearNode(el.schemaWarningsHost);
-    el.schemaWarningsHost.hidden = true;
     el.schemaTargetMeta.textContent = `${descriptor.title} · ${descriptor.kind} · ${descriptor.row_count} rows`;
-
-    if (descriptor.warnings && descriptor.warnings.length > 0) {
-      el.schemaWarningsHost.hidden = false;
-      const strong = document.createElement("strong");
-      strong.textContent = "[!] VIEW / DATASET WARNINGS:";
-      el.schemaWarningsHost.appendChild(strong);
-      for (const w of descriptor.warnings) {
-        const span = document.createElement("span");
-        span.textContent = `• ${w}`;
-        el.schemaWarningsHost.appendChild(span);
-      }
-    }
 
     for (const attr of allAttributesOf(descriptor)) {
       const tr = document.createElement("tr");
@@ -1719,6 +2946,9 @@
       if (attr.numeric_summary) {
         const ns = attr.numeric_summary;
         summary = `mean ${fmtNum(ns.mean)} ± ${fmtNum(ns.stddev)} | med ${fmtNum(ns.median)} [${fmtNum(ns.min)}..${fmtNum(ns.max)}]`;
+      } else if (attr.censored_numeric_summary) {
+        const ns = attr.censored_numeric_summary;
+        summary = `finite mean ${fmtNum(ns.mean)} | med ${fmtNum(ns.median)} (${attr.n_censored || 0} censored)`;
       } else if (attr.top_values && attr.top_values.length > 0) {
         summary = attr.top_values
           .slice(0, 3)
@@ -1753,7 +2983,7 @@
     }
   }
 
-  // PANEL 3: ALIGN & LINK BUILDERS
+  // PANEL 3: STREAMLINED ALIGN & LINK BUILDERS
   function targetAttributesById(targetId) {
     const ws = state.workspace;
     if (!ws) return [];
@@ -1764,24 +2994,176 @@
     return [];
   }
 
-  function refreshLinkKeyDropdowns() {
-    const leftAttrs = targetAttributesById(el.linkLeftId.value);
-    const rightAttrs = targetAttributesById(el.linkRightId.value);
-
-    const bestSug = (state.workspace?.link_suggestions || []).find(
-      (s) => s.left_id === el.linkLeftId.value && s.right_id === el.linkRightId.value
+  function selectedAlignDatasetIds() {
+    return Array.from(el.alignDatasetsList.querySelectorAll('input[type="checkbox"]:checked')).map(
+      (cb) => cb.value
     );
+  }
 
+  async function refreshAlignPlan() {
+    const dsIds = selectedAlignDatasetIds();
+    el.alignMismatchWrap.hidden = true;
+    if (dsIds.length < 2) {
+      state.alignPlan = null;
+      el.alignPlanSummary.textContent = "Select at least 2 datasets to preview auto-matched columns.";
+      clearNode(el.alignSuggestionsList);
+      return;
+    }
+
+    try {
+      const plan = await apiJson("/api/views/align/plan", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          dataset_ids: dsIds,
+          allow_unit_mismatch: el.alignAllowMismatch.checked,
+          include_unmapped_attributes: true,
+        }),
+      });
+      state.alignPlan = plan;
+
+      const aligned = (plan.spec && plan.spec.aligned_attributes) || [];
+      const conflicts = plan.unit_conflicts || [];
+      const conceptNames = aligned.map((a) => a.concept_name);
+      const summaryParts = [];
+      if (conceptNames.length > 0) {
+        const preview =
+          conceptNames.length <= 6
+            ? conceptNames.join(", ")
+            : `${conceptNames.slice(0, 6).join(", ")} (+${conceptNames.length - 6} more)`;
+        summaryParts.push(`Auto-matched ${conceptNames.length} columns: ${preview}`);
+      } else {
+        summaryParts.push("No shared column concepts auto-matched (exclusive columns will still be stacked).");
+      }
+      if (conflicts.length > 0) {
+        const conflictSummary = conflicts
+          .map((c) => c.concept_name || c.left_attribute || "unit conflict")
+          .join(", ");
+        summaryParts.push(`Unit conflict gated: ${conflictSummary}`);
+        el.alignMismatchWrap.hidden = false;
+        el.alignMismatchLabel.textContent = `Allow unit mismatch on ${conflictSummary} (raw values, no conversion)`;
+        logWarn(
+          `Combine preview detected unit conflict(s): ${conflictSummary}`,
+          `align-conflict:${dsIds.join(",")}:${conflictSummary}`
+        );
+      } else {
+        el.alignAllowMismatch.checked = false;
+      }
+      el.alignPlanSummary.textContent = summaryParts.join(" · ");
+
+      // Populate optional column override list inside collapsed <details>.
+      clearNode(el.alignSuggestionsList);
+      if (aligned.length === 0) {
+        const p = document.createElement("p");
+        p.className = "empty-inline";
+        p.textContent = "No matched columns to customize.";
+        el.alignSuggestionsList.appendChild(p);
+      } else {
+        aligned.forEach((item, idx) => {
+          const row = document.createElement("div");
+          row.className = "checkbox-row";
+          const cb = document.createElement("input");
+          cb.type = "checkbox";
+          cb.id = `align-concept-${idx}`;
+          cb.dataset.index = String(idx);
+          cb.checked = true;
+          const lbl = document.createElement("label");
+          lbl.htmlFor = cb.id;
+          const srcTxt = Object.entries(item.sources)
+            .map(([ds, col]) => `${ds}.${col}`)
+            .join(" + ");
+          lbl.textContent = `${item.concept_name}: ${srcTxt}`;
+          row.appendChild(cb);
+          row.appendChild(lbl);
+          el.alignSuggestionsList.appendChild(row);
+        });
+      }
+    } catch (err) {
+      state.alignPlan = null;
+      el.alignPlanSummary.textContent = `Preview unavailable: ${err.message}`;
+    }
+  }
+
+  function populateLinkOverrideDropdowns(leftId, rightId, selectedLeftKey = "", selectedRightKey = "") {
+    const leftAttrs = targetAttributesById(leftId);
+    const rightAttrs = targetAttributesById(rightId);
     populateSelect(
       el.linkLeftKey,
-      leftAttrs.map((a) => ({ value: a.column_name, label: `${a.original_name} (${a.role})` })),
-      bestSug ? bestSug.left_key : leftAttrs[0]?.column_name || ""
+      [
+        { value: "", label: "Auto-detect best key" },
+        ...leftAttrs.map((a) => ({ value: a.column_name, label: `${a.original_name} (${a.role})` })),
+      ],
+      selectedLeftKey
     );
     populateSelect(
       el.linkRightKey,
-      rightAttrs.map((a) => ({ value: a.column_name, label: `${a.original_name} (${a.role})` })),
-      bestSug ? bestSug.right_key : rightAttrs[0]?.column_name || ""
+      [
+        { value: "", label: "Auto-detect best key" },
+        ...rightAttrs.map((a) => ({ value: a.column_name, label: `${a.original_name} (${a.role})` })),
+      ],
+      selectedRightKey
     );
+  }
+
+  async function refreshLinkPlan() {
+    const leftId = el.linkLeftId.value;
+    const rightId = el.linkRightId.value;
+    el.linkMnWrap.hidden = true;
+
+    if (!leftId || !rightId || leftId === rightId) {
+      state.linkPlan = null;
+      el.linkPlanSummary.textContent = "Choose two different datasets or views to auto-detect join keys.";
+      return;
+    }
+
+    const payload = {
+      left_id: leftId,
+      right_id: rightId,
+      join_type: el.joinInner.checked ? "inner" : "left",
+      allow_many_to_many: el.linkAllowMn.checked,
+    };
+    if (el.linkLeftKey.value && el.linkRightKey.value) {
+      payload.left_keys = [el.linkLeftKey.value];
+      payload.right_keys = [el.linkRightKey.value];
+    }
+
+    try {
+      const plan = await apiJson("/api/views/link/plan", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      state.linkPlan = plan;
+      const spec = plan.spec;
+      const diag = plan.diagnostics;
+      if (!spec || !diag) {
+        el.linkPlanSummary.textContent = "No matching join key auto-detected. Open options below to select keys manually.";
+        return;
+      }
+
+      const lk = spec.left_keys.length > 1 ? `(${spec.left_keys.join(", ")})` : spec.left_keys[0];
+      const rk = spec.right_keys.length > 1 ? `(${spec.right_keys.join(", ")})` : spec.right_keys[0];
+      const pct = Math.round(diag.left_coverage_ratio * 100);
+      el.linkPlanSummary.textContent = `${lk} ↔ ${rk} · ${diag.cardinality} · ${pct}% matched (${diag.left_matched_rows}/${diag.left_rows} rows)`;
+
+      if (diag.fan_out_detected || diag.cardinality === "M:N") {
+        el.linkMnWrap.hidden = false;
+        el.linkMnLabel.textContent = `Allow ${diag.cardinality} row fan-out (${diag.left_rows} → ${diag.result_rows} rows)`;
+        logWarn(
+          `Link preview ${leftId} ↔ ${rightId} detected ${diag.cardinality} fan-out (${diag.left_rows} → ${diag.result_rows} rows).`,
+          `link-mn:${leftId}:${rightId}:${lk}:${rk}`
+        );
+      } else {
+        el.linkAllowMn.checked = false;
+      }
+
+      for (const w of diag.warnings || []) {
+        logWarn(`Link ${leftId} ↔ ${rightId}: ${w}`, `link-w:${leftId}:${rightId}:${w}`);
+      }
+    } catch (err) {
+      state.linkPlan = null;
+      el.linkPlanSummary.textContent = `No automatic join key detected (${err.message}).`;
+    }
   }
 
   function renderOrganizeBuilders() {
@@ -1793,8 +3175,10 @@
     if (ws.datasets.length === 0) {
       const p = document.createElement("p");
       p.className = "empty-inline";
-      p.textContent = "Upload 2+ datasets to stack vertically.";
+      p.textContent = "Upload 2+ datasets to combine.";
       el.alignDatasetsList.appendChild(p);
+      el.alignPlanSummary.textContent = "Upload 2+ datasets to auto-match shared columns.";
+      el.alignMismatchWrap.hidden = true;
     } else {
       ws.datasets.forEach((ds, idx) => {
         const row = document.createElement("div");
@@ -1804,41 +3188,13 @@
         cb.id = `align-ds-${ds.dataset_id}`;
         cb.value = ds.dataset_id;
         cb.checked = idx < 2;
+        cb.addEventListener("change", () => refreshAlignPlan());
         const lbl = document.createElement("label");
         lbl.htmlFor = cb.id;
         lbl.textContent = `${ds.name} (${ds.row_count}x${ds.attributes.length})`;
         row.appendChild(cb);
         row.appendChild(lbl);
         el.alignDatasetsList.appendChild(row);
-      });
-    }
-
-    // Alignment candidate checkboxes.
-    clearNode(el.alignSuggestionsList);
-    if (ws.alignment_suggestions.length === 0) {
-      const p = document.createElement("p");
-      p.className = "empty-inline";
-      p.textContent = "Upload 2+ datasets to review alignment candidates.";
-      el.alignSuggestionsList.appendChild(p);
-    } else {
-      const seenConcepts = new Set();
-      ws.alignment_suggestions.forEach((s, idx) => {
-        if (seenConcepts.has(s.suggested_concept_name)) return;
-        seenConcepts.add(s.suggested_concept_name);
-        const row = document.createElement("div");
-        row.className = "checkbox-row";
-        const cb = document.createElement("input");
-        cb.type = "checkbox";
-        cb.id = `align-sug-${idx}`;
-        cb.dataset.index = String(idx);
-        cb.checked = s.unit_compatible && s.similarity_score >= 0.5;
-        const lbl = document.createElement("label");
-        lbl.htmlFor = cb.id;
-        const badge = s.unit_compatible ? "[UNIT OK]" : "[UNIT CONFLICT]";
-        lbl.textContent = `${badge} ${s.suggested_concept_name}: ${s.left_dataset_id}.${s.left_attribute} + ${s.right_dataset_id}.${s.right_attribute}`;
-        row.appendChild(cb);
-        row.appendChild(lbl);
-        el.alignSuggestionsList.appendChild(row);
       });
     }
 
@@ -1849,127 +3205,147 @@
     ];
     const topLink = ws.link_suggestions[0];
     const defaultLeft = topLink ? topLink.left_id : allTargets[0]?.value || "";
-    const defaultRight = topLink ? topLink.right_id : allTargets[1]?.value || allTargets[0]?.value || "";
+    const defaultRight =
+      topLink ? topLink.right_id : allTargets[1]?.value || allTargets[0]?.value || "";
     populateSelect(el.linkLeftId, allTargets, defaultLeft);
     populateSelect(el.linkRightId, allTargets, defaultRight);
-    refreshLinkKeyDropdowns();
+    populateLinkOverrideDropdowns(defaultLeft, defaultRight);
+
+    if (ws.datasets.length >= 2) {
+      refreshAlignPlan();
+    }
+    if (allTargets.length >= 2) {
+      refreshLinkPlan();
+    } else {
+      el.linkPlanSummary.textContent = "Upload 2+ datasets to auto-detect join keys.";
+      el.linkMnWrap.hidden = true;
+    }
   }
 
-  el.linkLeftId.addEventListener("change", refreshLinkKeyDropdowns);
-  el.linkRightId.addEventListener("change", refreshLinkKeyDropdowns);
+  el.alignAllowMismatch.addEventListener("change", () => refreshAlignPlan());
+
+  el.linkLeftId.addEventListener("change", () => {
+    populateLinkOverrideDropdowns(el.linkLeftId.value, el.linkRightId.value);
+    refreshLinkPlan();
+  });
+
+  el.linkRightId.addEventListener("change", () => {
+    populateLinkOverrideDropdowns(el.linkLeftId.value, el.linkRightId.value);
+    refreshLinkPlan();
+  });
+
+  el.linkLeftKey.addEventListener("change", () => refreshLinkPlan());
+  el.linkRightKey.addEventListener("change", () => refreshLinkPlan());
+  el.joinLeft.addEventListener("change", () => refreshLinkPlan());
+  el.joinInner.addEventListener("change", () => refreshLinkPlan());
+  el.linkAllowMn.addEventListener("change", () => refreshLinkPlan());
 
   el.alignForm.addEventListener("submit", async (evt) => {
     evt.preventDefault();
-    clearBanners();
-    const ws = state.workspace;
-    if (!ws) return;
-
-    const selectedDsIds = Array.from(
-      el.alignDatasetsList.querySelectorAll('input[type="checkbox"]:checked')
-    ).map((cb) => cb.value);
-
-    if (selectedDsIds.length < 2) {
-      setError("Select at least 2 datasets for a vertical alignment view.");
+    const dsIds = selectedAlignDatasetIds();
+    if (dsIds.length < 2) {
+      logError("Select at least 2 datasets to create a combined view.");
       return;
     }
 
-    const dsSet = new Set(selectedDsIds);
-    const alignedItems = [];
-    const allowMismatch = el.alignAllowMismatch.checked;
-    const checkedSugs = el.alignSuggestionsList.querySelectorAll('input[type="checkbox"]:checked');
-    for (const cb of checkedSugs) {
-      const s = ws.alignment_suggestions[Number(cb.dataset.index)];
-      if (!s || !dsSet.has(s.left_dataset_id) || !dsSet.has(s.right_dataset_id)) continue;
-      alignedItems.push({
-        concept_name: s.suggested_concept_name,
-        sources: {
-          [s.left_dataset_id]: s.left_attribute,
-          [s.right_dataset_id]: s.right_attribute,
-        },
-        allow_unit_mismatch: allowMismatch,
-      });
-    }
-
+    el.btnAlignSubmit.disabled = true;
     try {
+      const customTitle = el.alignTitle.value.trim();
+      const allowMismatch = el.alignAllowMismatch.checked;
+      let payload;
+
+      if (state.alignPlan && state.alignPlan.spec) {
+        const checkedIdx = new Set(
+          Array.from(el.alignSuggestionsList.querySelectorAll('input[type="checkbox"]:checked')).map(
+            (cb) => Number(cb.dataset.index)
+          )
+        );
+        const alignedAttrs = (state.alignPlan.spec.aligned_attributes || []).filter((_, i) =>
+          checkedIdx.size > 0 || el.alignSuggestionsList.children.length === 0
+            ? checkedIdx.has(i) || el.alignSuggestionsList.querySelectorAll('input[type="checkbox"]').length === 0
+            : false
+        );
+        payload = {
+          view_id: state.alignPlan.spec.view_id,
+          title: customTitle || state.alignPlan.spec.title,
+          dataset_ids: dsIds,
+          aligned_attributes: alignedAttrs.map((item) => ({
+            ...item,
+            allow_unit_mismatch: allowMismatch || Boolean(item.allow_unit_mismatch),
+          })),
+          include_unmapped_attributes: true,
+        };
+      } else {
+        payload = {
+          dataset_ids: dsIds,
+          title: customTitle || undefined,
+          allow_unit_mismatch: allowMismatch,
+          include_unmapped_attributes: true,
+        };
+      }
+
       const data = await apiJson("/api/views/align", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          view_id: el.alignViewId.value.trim(),
-          title: el.alignTitle.value.trim(),
-          dataset_ids: selectedDsIds,
-          aligned_attributes: alignedItems,
-          include_unmapped_attributes: el.alignIncludeUnmapped.checked,
-        }),
+        body: JSON.stringify(payload),
       });
-      setStatus(`Created aligned view '${data.descriptor.target_id}' (${data.descriptor.row_count} rows).`);
+      logOk(
+        `Created combined view '${data.descriptor.title}' (${data.descriptor.row_count} rows).`
+      );
+      el.alignTitle.value = "";
       applyWorkspaceUpdate(data.workspace, data.descriptor.target_id);
       selectTab(el.tabs[0]);
     } catch (err) {
-      setError(err.message);
-    }
-  });
-
-  function buildLinkSpecPayload() {
-    return {
-      view_id: el.linkViewId.value.trim(),
-      title: el.linkTitle.value.trim(),
-      left_id: el.linkLeftId.value,
-      right_id: el.linkRightId.value,
-      left_keys: [el.linkLeftKey.value],
-      right_keys: [el.linkRightKey.value],
-      join_type: el.joinInner.checked ? "inner" : "left",
-      normalize_keys: el.linkNormalize.checked,
-      allow_many_to_many: el.linkAllowMn.checked,
-    };
-  }
-
-  el.btnLinkPreview.addEventListener("click", async () => {
-    clearBanners();
-    clearNode(el.linkPreviewBox);
-    try {
-      const data = await apiJson("/api/views/link/preview", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(buildLinkSpecPayload()),
-      });
-      const d = data.diagnostics;
-      el.linkPreviewBox.hidden = false;
-      const lines = [
-        `CARDINALITY: ${d.cardinality} | FAN-OUT: ${d.fan_out_detected ? "YES [!]" : "NO"}`,
-        `ROWS: left=${d.left_rows}, right=${d.right_rows} → result=${d.result_rows}`,
-        `COVERAGE: ${d.left_matched_rows}/${d.left_rows} left rows matched (${Math.round(d.left_coverage_ratio * 100)}%)`,
-      ];
-      if (d.sample_unmatched_left_keys.length > 0) {
-        lines.push(`UNMATCHED LEFT SAMPLES: ${d.sample_unmatched_left_keys.join(", ")}`);
-      }
-      for (const w of d.warnings) {
-        lines.push(`[!] ${w}`);
-      }
-      for (const line of lines) {
-        const span = document.createElement("span");
-        span.textContent = line;
-        el.linkPreviewBox.appendChild(span);
-      }
-    } catch (err) {
-      setError(err.message);
+      logError(err.message);
+    } finally {
+      el.btnAlignSubmit.disabled = false;
     }
   });
 
   el.linkForm.addEventListener("submit", async (evt) => {
     evt.preventDefault();
-    clearBanners();
+    const leftId = el.linkLeftId.value;
+    const rightId = el.linkRightId.value;
+    if (!leftId || !rightId || leftId === rightId) {
+      logError("Select two different datasets or views to create a linked view.");
+      return;
+    }
+
+    el.btnLinkSubmit.disabled = true;
     try {
+      const customTitle = el.linkTitle.value.trim();
+      const overrideKeys = Boolean(el.linkLeftKey.value && el.linkRightKey.value);
+      const payload = {
+        left_id: leftId,
+        right_id: rightId,
+        join_type: el.joinInner.checked ? "inner" : "left",
+        allow_many_to_many: el.linkAllowMn.checked,
+      };
+      if (customTitle) payload.title = customTitle;
+      if (overrideKeys) {
+        payload.left_keys = [el.linkLeftKey.value];
+        payload.right_keys = [el.linkRightKey.value];
+      } else if (state.linkPlan && state.linkPlan.spec) {
+        payload.view_id = state.linkPlan.spec.view_id;
+        payload.title = customTitle || state.linkPlan.spec.title;
+        payload.left_keys = state.linkPlan.spec.left_keys;
+        payload.right_keys = state.linkPlan.spec.right_keys;
+        payload.normalize_keys = state.linkPlan.spec.normalize_keys;
+      }
+
       const data = await apiJson("/api/views/link", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(buildLinkSpecPayload()),
+        body: JSON.stringify(payload),
       });
-      setStatus(`Created linked view '${data.descriptor.target_id}' (${data.descriptor.row_count} rows).`);
+      logOk(`Created linked view '${data.descriptor.title}' (${data.descriptor.row_count} rows).`);
+      el.linkTitle.value = "";
       applyWorkspaceUpdate(data.workspace, data.descriptor.target_id);
       selectTab(el.tabs[0]);
     } catch (err) {
-      setError(err.message);
+      logError(err.message);
+    } finally {
+      el.btnLinkSubmit.disabled = false;
     }
   });
 
@@ -2018,7 +3394,7 @@
         el.rowsTbody.appendChild(tr);
       }
     } catch (err) {
-      setError(err.message);
+      logError(err.message);
     }
   }
 
@@ -2033,32 +3409,38 @@
   });
 
   // INTERACTIVE GRAPH CONTROLS
-  el.modeGrouped.addEventListener("change", () => {
-    if (el.modeGrouped.checked) {
-      state.assocMode = "grouped";
-      syncAssocControls();
-      renderAssociationGraph();
-      renderQuickAssociationChips();
-    }
-  });
+  function setModeAndRender(mode) {
+    state.assocMode = mode;
+    state.logX = false;
+    state.logY = false;
+    syncAssocControls();
+    renderAssociationGraph();
+    renderQuickAssociationChips();
+  }
 
+  el.modeGrouped.addEventListener("change", () => {
+    if (el.modeGrouped.checked) setModeAndRender("grouped");
+  });
   el.modeScatter.addEventListener("change", () => {
-    if (el.modeScatter.checked) {
-      state.assocMode = "scatter";
-      syncAssocControls();
-      renderAssociationGraph();
-      renderQuickAssociationChips();
-    }
+    if (el.modeScatter.checked) setModeAndRender("scatter");
+  });
+  el.modeTemporal.addEventListener("change", () => {
+    if (el.modeTemporal.checked) setModeAndRender("temporal");
+  });
+  el.modeCategorical.addEventListener("change", () => {
+    if (el.modeCategorical.checked) setModeAndRender("categorical");
   });
 
   el.assocXSelect.addEventListener("change", () => {
     state.assocX = el.assocXSelect.value;
+    updateLogScaleControls();
     renderAssociationGraph();
     renderQuickAssociationChips();
   });
 
   el.assocYSelect.addEventListener("change", () => {
     state.assocY = el.assocYSelect.value;
+    updateLogScaleControls();
     renderAssociationGraph();
     renderQuickAssociationChips();
   });
@@ -2073,6 +3455,16 @@
     renderAssociationGraph();
   });
 
+  el.assocLogX.addEventListener("change", () => {
+    state.logX = el.assocLogX.checked;
+    renderAssociationGraph();
+  });
+
+  el.assocLogY.addEventListener("change", () => {
+    state.logY = el.assocLogY.checked;
+    renderAssociationGraph();
+  });
+
   el.distColSelect.addEventListener("change", () => {
     state.distCol = el.distColSelect.value;
     renderDistributionCard();
@@ -2084,11 +3476,12 @@
 
   // INITIAL BOOTSTRAP
   async function boot() {
+    renderLogsDrawer();
     try {
       const workspace = await apiJson("/api/workspace");
       applyWorkspaceUpdate(workspace, null);
     } catch (err) {
-      setError(`Unable to connect to local LabBoard middleware: ${err.message}`);
+      logError(`Unable to connect to local LabBoard middleware: ${err.message}`);
     }
   }
 
