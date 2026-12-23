@@ -7,8 +7,10 @@ import http.client
 import json
 import re
 import shutil
+import sqlite3
 import subprocess
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -115,9 +117,11 @@ def test_static_frontend_security_accessibility_and_monochrome_invariants() -> N
         http_urls = re.findall(r"http://[^\s\"')]+", asset_text)
         assert all(u == "http://www.w3.org/2000/svg" for u in http_urls)
 
-    # Blocking loading modal: native <dialog> with closedby="none" and a native <progress>.
+    # Blocking loading modal: native <dialog> with closedby="none", <progress>, and Cancel button.
     assert re.search(r'<dialog id="loading-modal"[^>]*\bclosedby="none"', html_text)
     assert '<progress id="loading-progress"' in html_text
+    assert 'id="btn-loading-cancel"' in html_text
+    assert "/api/operations/cancel" in js_text
     assert 'role="dialog"' not in html_text
     assert "aria-modal" not in html_text
     assert ".showModal()" in js_text
@@ -764,6 +768,102 @@ def test_auto_align_and_link_plan_and_materialize_endpoints() -> None:
         )
         assert st_clink == 201
         assert clink["descriptor"]["row_count"] == 4
+    finally:
+        mw.close()
+
+
+def test_mn_cap_409_and_multithreaded_sqlite_cancel_and_reset() -> None:
+    mw = LabBoardMiddleware(":memory:")
+    try:
+        # 1. Runaway M:N Cartesian fan-out (>250,000 rows) returns HTTP 409 rapidly.
+        wide_a = ("grp,va\n" + "".join(f"K,{i}\n" for i in range(600))).encode()
+        wide_b = ("grp,vb\n" + "".join(f"K,{i}\n" for i in range(600))).encode()
+        mw.workspace.add_dataset_bytes(wide_a, source_name="wide_a.csv")
+        mw.workspace.add_dataset_bytes(wide_b, source_name="wide_b.csv")
+
+        t0 = time.perf_counter()
+        st, body = _dispatch_json_post(
+            mw,
+            "/api/views/link",
+            {
+                "left_id": "wide_a",
+                "right_id": "wide_b",
+                "left_keys": ["grp"],
+                "right_keys": ["grp"],
+                "allow_many_to_many": True,
+            },
+        )
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        assert st == 409
+        assert body["error"]["type"] == "LinkIntegrityError"
+        assert "safety cap" in body["error"]["message"].lower()
+        assert elapsed_ms < 500.0
+
+        # 2. Idle cancel returns cancelled=False without arming a stray SQLite interrupt.
+        st_idle, idle_body = _dispatch_json_post(mw, "/api/operations/cancel", {})
+        assert st_idle == 200
+        assert idle_body["cancelled"] is False
+        assert mw.dispatch("GET", "/api/workspace", {}).status == 200
+
+        # 3. Active long-running SQLite query is interrupted by POST /api/operations/cancel.
+        heavy_sql = (
+            "WITH RECURSIVE cnt(x) AS "
+            "(SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 50000000) "
+            "SELECT SUM(x) FROM cnt"
+        )
+        started = threading.Event()
+        errors: list[Exception] = []
+
+        def _run_heavy_query() -> None:
+            try:
+                with mw._locked_operation():
+                    started.set()
+                    mw.workspace.catalog.connection.execute(heavy_sql).fetchone()
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        worker = threading.Thread(target=_run_heavy_query, daemon=True)
+        worker.start()
+        assert started.wait(timeout=2.0)
+        time.sleep(0.05)
+
+        t_cancel = time.perf_counter()
+        st_cancel, cancel_body = _dispatch_json_post(mw, "/api/operations/cancel", {})
+        worker.join(timeout=2.0)
+        assert st_cancel == 200
+        assert cancel_body["cancelled"] is True
+        assert not worker.is_alive()
+        assert (time.perf_counter() - t_cancel) < 1.5
+        assert errors and isinstance(errors[0], sqlite3.OperationalError)
+        assert "interrupt" in str(errors[0]).lower()
+        assert mw.dispatch("GET", "/api/workspace", {}).status == 200
+
+        # 4. POST /api/workspace/reset interrupts an active query before acquiring lock.
+        started2 = threading.Event()
+        errors2: list[Exception] = []
+
+        def _run_heavy_query_2() -> None:
+            try:
+                with mw._locked_operation():
+                    started2.set()
+                    mw.workspace.catalog.connection.execute(heavy_sql).fetchone()
+            except Exception as exc:  # noqa: BLE001
+                errors2.append(exc)
+
+        worker2 = threading.Thread(target=_run_heavy_query_2, daemon=True)
+        worker2.start()
+        assert started2.wait(timeout=2.0)
+        time.sleep(0.05)
+
+        t_reset = time.perf_counter()
+        st_reset, reset_body = _dispatch_json_post(mw, "/api/workspace/reset", {"confirm": True})
+        worker2.join(timeout=2.0)
+        assert st_reset == 200
+        assert reset_body["workspace"]["datasets"] == []
+        assert not worker2.is_alive()
+        assert (time.perf_counter() - t_reset) < 1.5
+        assert errors2 and isinstance(errors2[0], sqlite3.OperationalError)
+        assert mw.dispatch("GET", "/api/workspace", {}).status == 200
     finally:
         mw.close()
 

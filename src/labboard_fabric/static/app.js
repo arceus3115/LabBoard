@@ -4821,7 +4821,7 @@
 
     // Cardinality & row-multiplier gauge (stacked cleanly in left column so long tags never overlap the track).
     const capExceeded = Boolean(opts.mnCapExceeded);
-    const blocked = d.cardinality === "M:N" && !(el.linkAllowMn && el.linkAllowMn.checked);
+    const blocked = !compact && d.cardinality === "M:N" && !(el.linkAllowMn && el.linkAllowMn.checked);
     const fan = d.cardinality === "1:N" || d.multiplier > 1.0005;
     let tone = "var(--accent-blue)";
     let tag = `[${d.cardinality}]`;
