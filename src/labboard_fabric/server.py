@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import contextlib
 import csv
 import email.parser
 import email.policy
 import io
 import json
 import mimetypes
+import sqlite3
 import threading
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -317,10 +319,37 @@ class LabBoardMiddleware:
         self._db_path = str(db_path)
         self._max_upload_bytes = max_upload_bytes
         self._lock = threading.RLock()
+        self._op_state_lock = threading.Lock()
+        self._active_ops = 0
+        self._cancel_requested = threading.Event()
         self._workspace = FabricWorkspace(self._db_path)
         self._suggestion_cache: (
             tuple[tuple[Any, ...], tuple[list[dict[str, Any]], list[dict[str, Any]]]] | None
         ) = None
+
+    @contextlib.contextmanager
+    def _locked_operation(self) -> Iterator[None]:
+        """Acquire the workspace lock while marking the active SQLite connection interruptible."""
+        with self._lock:
+            with self._op_state_lock:
+                self._active_ops += 1
+                if self._active_ops == 1:
+                    self._cancel_requested.clear()
+            try:
+                yield
+            finally:
+                with self._op_state_lock:
+                    self._active_ops = max(0, self._active_ops - 1)
+
+    def cancel_active_operations(self) -> bool:
+        """Interrupt any in-flight SQLite query without blocking on the workspace lock."""
+        with self._op_state_lock:
+            if self._active_ops <= 0:
+                return False
+            self._cancel_requested.set()
+            conn = self._workspace.catalog.connection
+        conn.interrupt()
+        return True
 
     @property
     def max_upload_bytes(self) -> int:
@@ -389,7 +418,7 @@ class LabBoardMiddleware:
 
     def load_demo_study(self) -> dict[str, Any]:
         """Load the deterministic synthetic multi-site study into the workspace."""
-        with self._lock:
+        with self._locked_operation():
             ingested: list[dict[str, Any]] = []
             metrics_list: list[dict[str, Any]] = []
             for filename, payload, sidecar in _generate_synthetic_demo_files():
@@ -522,7 +551,7 @@ class LabBoardMiddleware:
 
         explicit_sidecar_bytes = explicit_sidecars[0].content if explicit_sidecars else None
 
-        with self._lock:
+        with self._locked_operation():
             ingested_records: list[dict[str, Any]] = []
             metrics_list: list[dict[str, Any]] = []
             paired_sidecars: list[dict[str, str]] = []
@@ -597,7 +626,7 @@ class LabBoardMiddleware:
                 if path.startswith("/static/"):
                     return self._serve_static(unquote(path[len("/static/") :]))
                 if path == "/api/health":
-                    with self._lock:
+                    with self._locked_operation():
                         return _json_response(
                             200,
                             {
@@ -608,13 +637,13 @@ class LabBoardMiddleware:
                             },
                         )
                 if path == "/api/workspace":
-                    with self._lock:
+                    with self._locked_operation():
                         return _json_response(200, self._workspace_snapshot())
                 if path == "/api/views/upset":
                     raw_ids = query.get("dataset_ids", [""])[0]
                     ds_filter = [t.strip() for t in raw_ids.split(",") if t.strip()] or None
                     max_ds = min(max(int(query.get("max_datasets", ["6"])[0]), 1), 6)
-                    with self._lock:
+                    with self._locked_operation():
                         delegate = getattr(self._workspace, "compute_entity_overlap_upset", None)
                         if callable(delegate):
                             upset = delegate(ds_filter, max_ds)
@@ -632,7 +661,7 @@ class LabBoardMiddleware:
                         raw_limit = int(query.get("limit", [str(DEFAULT_PREVIEW_ROWS)])[0])
                         row_limit = min(max(raw_limit, 1), MAX_PREVIEW_ROWS)
                         offset = max(int(query.get("offset", ["0"])[0]), 0)
-                        with self._lock:
+                        with self._locked_operation():
                             payload = compute_visibility_payload(
                                 self._workspace, target_id, row_limit=row_limit, offset=offset
                             )
@@ -640,7 +669,7 @@ class LabBoardMiddleware:
                     if action == "rows":
                         limit = min(max(int(query.get("limit", ["50"])[0]), 1), 500)
                         offset = max(int(query.get("offset", ["0"])[0]), 0)
-                        with self._lock:
+                        with self._locked_operation():
                             descriptor = self._workspace.describe_for_dashboard(target_id)
                             rows = self._workspace.query_rows(target_id, limit=limit, offset=offset)
                         return _json_response(
@@ -657,6 +686,9 @@ class LabBoardMiddleware:
                 return _error_response(404, "NotFound", f"Route not found: {path}")
 
             if method == "POST":
+                if path == "/api/operations/cancel":
+                    cancelled = self.cancel_active_operations()
+                    return _json_response(200, {"status": "ok", "cancelled": cancelled})
                 if path == "/api/datasets/upload":
                     return self._handle_upload(headers, body, query)
                 if path == "/api/datasets/demo":
@@ -664,7 +696,7 @@ class LabBoardMiddleware:
                 if path == "/api/views/align/plan":
                     payload = self._parse_json_body(body)
                     ds_ids = payload.get("dataset_ids")
-                    with self._lock:
+                    with self._locked_operation():
                         plan = self._workspace.plan_alignment(
                             ds_ids,
                             view_id=payload.get("view_id"),
@@ -679,7 +711,7 @@ class LabBoardMiddleware:
                         return _json_response(200, plan)
                 if path == "/api/views/align":
                     payload = self._parse_json_body(body)
-                    with self._lock:
+                    with self._locked_operation():
                         if "aligned_attributes" in payload and "view_id" in payload:
                             spec = AlignmentSpec.model_validate(payload)
                             desc = self._workspace.create_aligned_view(spec)
@@ -711,7 +743,7 @@ class LabBoardMiddleware:
                     join_type_raw = str(payload.get("join_type", "left")).strip().lower()
                     if join_type_raw not in ("left", "inner"):
                         raise SchemaAlignmentError(f"Unsupported join_type: {join_type_raw!r}")
-                    with self._lock:
+                    with self._locked_operation():
                         plan = self._workspace.plan_entity_link(
                             left_id,
                             right_id,
@@ -727,12 +759,12 @@ class LabBoardMiddleware:
                 if path == "/api/views/link/preview":
                     payload = self._parse_json_body(body)
                     spec = EntityLinkSpec.model_validate(payload)
-                    with self._lock:
+                    with self._locked_operation():
                         diag = self._workspace.preview_entity_link(spec)
                         return _json_response(200, {"diagnostics": diag.model_dump()})
                 if path == "/api/views/link":
                     payload = self._parse_json_body(body)
-                    with self._lock:
+                    with self._locked_operation():
                         if (
                             "view_id" in payload
                             and "left_keys" in payload
@@ -781,6 +813,7 @@ class LabBoardMiddleware:
                             "ResetConfirmationRequired",
                             "Resetting a file-backed SQLite workspace requires confirm=true.",
                         )
+                    self.cancel_active_operations()
                     with self._lock:
                         self._workspace.close()
                         if self._db_path != ":memory:":
@@ -788,6 +821,8 @@ class LabBoardMiddleware:
                             if db_file.exists():
                                 db_file.unlink()
                         self._workspace = FabricWorkspace(self._db_path)
+                        self._suggestion_cache = None
+                        self._cancel_requested.clear()
                         return _json_response(200, {"workspace": self._workspace_snapshot()})
 
                 return _error_response(404, "NotFound", f"Route not found: {path}")
@@ -805,6 +840,14 @@ class LabBoardMiddleware:
             )
         except CatalogNotFoundError as exc:
             return _error_response(404, "CatalogNotFoundError", str(exc))
+        except sqlite3.OperationalError as exc:
+            if "interrupt" in str(exc).lower() or self._cancel_requested.is_set():
+                return _error_response(
+                    409,
+                    "OperationCancelled",
+                    "Operation cancelled by user or session reset.",
+                )
+            return _error_response(500, "DatabaseError", str(exc))
         except (IngestionError, SchemaAlignmentError, ValidationError, ValueError) as exc:
             return _error_response(400, type(exc).__name__, str(exc))
         except FabricError as exc:

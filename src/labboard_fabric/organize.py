@@ -39,6 +39,7 @@ _IDENT_CLEAN_RE = re.compile(r"[^A-Za-z0-9_]+")
 _INTERNAL_PREFIX = "_lb_"
 _MAX_UNMATCHED_SAMPLES = 10
 _CANONICAL_LTRIM_CHARS = "abcdefghijklmnopqrstuvwxyz-_ :"
+MAX_MN_MATERIALIZED_ROWS = 250_000
 
 KeyMatchMode = Literal["exact", "normalized", "canonical"]
 
@@ -97,6 +98,25 @@ class _TargetInfo:
     source_dataset_ids: tuple[str, ...]
     attributes: tuple[AttributeProfile, ...]
     row_provenance_dataset_ids: tuple[str, ...]
+
+
+def _restore_view_after_error(
+    catalog: FabricCatalog,
+    quoted_view: str,
+    previous_sql: str | None,
+) -> None:
+    """Drop an unfinished view and restore any prior SQL, retrying once on SQLite interrupt."""
+    for attempt in range(2):
+        try:
+            with catalog.connection:
+                catalog.connection.execute(f"DROP VIEW IF EXISTS {quoted_view}")
+                if previous_sql is not None:
+                    catalog.connection.execute(previous_sql)
+            return
+        except sqlite3.OperationalError as exc:
+            if attempt == 0 and "interrupt" in str(exc).lower():
+                continue
+            raise
 
 
 def _quote_sql_string(value: str) -> str:
@@ -1478,10 +1498,7 @@ def create_aligned_view(
         ).fetchone()
         row_count = int(row_count_row["cnt"]) if row_count_row is not None else 0
     except Exception:
-        with catalog.connection:
-            catalog.connection.execute(f"DROP VIEW IF EXISTS {quoted_view}")
-            if previous_sql is not None:
-                catalog.connection.execute(previous_sql)
+        _restore_view_after_error(catalog, quoted_view, previous_sql)
         raise
 
     removed_stale = _cleanup_stale_dependent_views(catalog, spec.view_id)
@@ -2010,6 +2027,7 @@ def _create_linked_view_with_modes(
     spec: EntityLinkSpec,
     *,
     column_modes: Sequence[KeyMatchMode] | None = None,
+    max_mn_result_rows: int | None = MAX_MN_MATERIALIZED_ROWS,
 ) -> OrganizedViewDescriptor:
     """Create and register an entity-linked SQLite view with explicit per-key match modes."""
     _validate_view_id(catalog, spec.view_id)
@@ -2037,6 +2055,19 @@ def _create_linked_view_with_modes(
             f"({spec.left_id} <-> {spec.right_id}: {diagnostics.left_rows} left rows "
             f"would expand to {diagnostics.result_rows} rows). "
             "Set allow_many_to_many=True to explicitly override.",
+            diagnostics=diagnostics,
+        )
+    if (
+        diagnostics.cardinality == "M:N"
+        and max_mn_result_rows is not None
+        and diagnostics.result_rows > max_mn_result_rows
+    ):
+        raise LinkIntegrityError(
+            f"Many-to-many entity link '{spec.view_id}' ({spec.left_id} <-> {spec.right_id}) "
+            f"would expand {diagnostics.left_rows} left rows to "
+            f"{diagnostics.result_rows:,} rows ({diagnostics.row_multiplier:.2f}x fan-out), "
+            f"exceeding the {max_mn_result_rows:,}-row M:N safety cap. "
+            "Choose a more specific entity or composite join key.",
             diagnostics=diagnostics,
         )
 
@@ -2135,10 +2166,7 @@ def _create_linked_view_with_modes(
         ).fetchone()
         row_count = int(row_count_row["cnt"]) if row_count_row is not None else 0
     except Exception:
-        with catalog.connection:
-            catalog.connection.execute(f"DROP VIEW IF EXISTS {quoted_view}")
-            if previous_sql is not None:
-                catalog.connection.execute(previous_sql)
+        _restore_view_after_error(catalog, quoted_view, previous_sql)
         raise
 
     removed_stale = _cleanup_stale_dependent_views(catalog, spec.view_id)
@@ -2178,9 +2206,15 @@ def _create_linked_view_with_modes(
 def create_linked_view(
     catalog: FabricCatalog,
     spec: EntityLinkSpec,
+    *,
+    max_mn_result_rows: int | None = MAX_MN_MATERIALIZED_ROWS,
 ) -> OrganizedViewDescriptor:
     """Create and register a non-destructive entity-linked SQLite view with fan-out safety."""
-    return _create_linked_view_with_modes(catalog, spec)
+    return _create_linked_view_with_modes(
+        catalog,
+        spec,
+        max_mn_result_rows=max_mn_result_rows,
+    )
 
 
 @dataclass(frozen=True)
@@ -2936,14 +2970,22 @@ def _plan_entity_link_internal(
                 "overlap without introducing fan-out)."
             )
 
-        if diag.cardinality == "M:N" and not allow_many_to_many:
-            auto_decisions.append(
-                "Blocked by M:N fan-out guardrail; set allow_many_to_many=True "
-                "to override explicitly."
-            )
+    mn_cap_exceeded = diag.cardinality == "M:N" and diag.result_rows > MAX_MN_MATERIALIZED_ROWS
+    if mn_cap_exceeded:
+        auto_decisions.append(
+            f"Blocked M:N Cartesian fan-out ({diag.left_rows} -> {diag.result_rows:,} rows "
+            f"exceeds the {MAX_MN_MATERIALIZED_ROWS:,}-row M:N safety cap); select a more "
+            "specific entity or composite join key."
+        )
+    elif diag.cardinality == "M:N" and not allow_many_to_many:
+        auto_decisions.append(
+            "Blocked by M:N fan-out guardrail; set allow_many_to_many=True to override explicitly."
+        )
 
-    can_materialize = diag.cardinality != "empty" and (
-        diag.cardinality != "M:N" or allow_many_to_many
+    can_materialize = (
+        diag.cardinality != "empty"
+        and not mn_cap_exceeded
+        and (diag.cardinality != "M:N" or allow_many_to_many)
     )
 
     lhs_label = ", ".join(chosen.left_keys)
@@ -2978,6 +3020,8 @@ def _plan_entity_link_internal(
         "summary": summary,
         "auto_decisions": auto_decisions,
         "can_materialize": can_materialize,
+        "mn_cap_exceeded": mn_cap_exceeded,
+        "max_mn_result_rows": MAX_MN_MATERIALIZED_ROWS,
         "candidates": top_candidates_summary,
     }
     return plan, spec, chosen.column_modes
@@ -3026,6 +3070,7 @@ def create_auto_linked_view(
     replace_existing: bool = False,
     canonicalize_keys: bool | None = None,
     right_prefix: str | None = None,
+    max_mn_result_rows: int | None = MAX_MN_MATERIALIZED_ROWS,
 ) -> OrganizedViewDescriptor:
     """Plan and materialize an auto-preconditioned entity-linked view with all safety guardrails."""
     allow_canonical = True if canonicalize_keys is None else bool(canonicalize_keys)
@@ -3046,7 +3091,12 @@ def create_auto_linked_view(
     if canonicalize_keys is True:
         column_modes = ("canonical",) * len(spec.left_keys)
         spec = spec.model_copy(update={"normalize_keys": True})
-    return _create_linked_view_with_modes(catalog, spec, column_modes=column_modes)
+    return _create_linked_view_with_modes(
+        catalog,
+        spec,
+        column_modes=column_modes,
+        max_mn_result_rows=max_mn_result_rows,
+    )
 
 
 def describe_for_dashboard(
