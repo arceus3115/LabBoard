@@ -157,14 +157,18 @@
                     <input type="radio" id="mode-categorical" name="assoc-mode" value="categorical">
                     <label for="mode-categorical">Category &times; Category</label>
                   </div>
+                  <div class="radio-row" id="mode-pca-wrap" hidden>
+                    <input type="radio" id="mode-pca" name="assoc-mode" value="pca">
+                    <label for="mode-pca">Multivariate PCA</label>
+                  </div>
                 </fieldset>
 
-                <div class="field-stack">
+                <div class="field-stack" id="assoc-x-wrap">
                   <label for="assoc-x-select" id="assoc-x-label">X Axis / Group</label>
                   <select id="assoc-x-select"></select>
                 </div>
 
-                <div class="field-stack">
+                <div class="field-stack" id="assoc-y-wrap">
                   <label for="assoc-y-select" id="assoc-y-label">Y Axis (Measure)</label>
                   <select id="assoc-y-select"></select>
                 </div>
@@ -174,10 +178,20 @@
                   <select id="assoc-shape-select"></select>
                 </div>
 
+                <div class="field-stack" id="trend-model-wrap" hidden>
+                  <label for="assoc-trend-model">Trend Model</label>
+                  <select id="assoc-trend-model"></select>
+                </div>
+
+                <div class="field-stack" id="error-mode-wrap" hidden>
+                  <label for="assoc-error-mode">Uncertainty &amp; Shape</label>
+                  <select id="assoc-error-mode"></select>
+                </div>
+
                 <div class="field-stack align-end">
                   <div class="checkbox-row" id="assoc-overlay-wrap">
                     <input type="checkbox" id="assoc-overlay-toggle" checked>
-                    <label for="assoc-overlay-toggle" id="assoc-overlay-label">Show Mean &plusmn; SD / OLS Trend</label>
+                    <label for="assoc-overlay-toggle" id="assoc-overlay-label">Show Mean &plusmn; 95% CI / Trend</label>
                   </div>
                   <div class="log-scale-row" id="log-controls-wrap" hidden>
                     <div class="checkbox-row" id="log-x-wrap" hidden>
@@ -192,15 +206,30 @@
                 </div>
               </div>
 
+              <div id="assoc-view-switches" class="view-switches-row" hidden>
+                <button type="button" id="btn-toggle-residuals" class="btn-secondary btn-small" aria-pressed="false" hidden>Residuals vs. Fitted</button>
+                <button type="button" id="btn-toggle-density" class="btn-secondary btn-small" aria-pressed="false" hidden>2D Density Grid</button>
+                <button type="button" id="btn-toggle-derivative" class="btn-secondary btn-small" aria-pressed="false" hidden>Rate of Change (&Delta;y/&Delta;t)</button>
+                <button type="button" id="btn-toggle-heatmap" class="btn-secondary btn-small" aria-pressed="false" hidden>2D Residual Heatmap</button>
+              </div>
+
+              <div id="assoc-inference-strip" class="inference-strip" aria-live="polite" hidden></div>
+
               <figure class="svg-figure">
                 <div id="assoc-svg-host" class="svg-host"></div>
                 <figcaption id="assoc-figcaption" class="figure-caption"></figcaption>
               </figure>
 
               <details class="data-alt-details">
-                <summary>View Accessible Association Summary Table</summary>
+                <summary>View Accessible Association &amp; Model Summary Table</summary>
                 <div tabindex="0" role="region" aria-label="Association summary table" class="table-wrapper">
                   <table id="assoc-summary-table"></table>
+                </div>
+                <div id="assoc-posthoc-wrap" class="posthoc-wrap" hidden>
+                  <h3 class="sub-heading posthoc-heading">Holm&ndash;Bonferroni Pairwise Post-Hoc Contrasts</h3>
+                  <div tabindex="0" role="region" aria-label="Pairwise post-hoc contrasts" class="table-wrapper">
+                    <table id="assoc-posthoc-table"></table>
+                  </div>
                 </div>
               </details>
             </article>
@@ -227,6 +256,10 @@
                   <div class="field-stack grow">
                     <label for="dist-col-select">Inspect Attribute</label>
                     <select id="dist-col-select"></select>
+                  </div>
+                  <div class="chip-row" role="group" aria-label="Distribution view">
+                    <button type="button" id="btn-dist-hist" class="assoc-chip" aria-pressed="true">Histogram</button>
+                    <button type="button" id="btn-dist-ecdf" class="assoc-chip" aria-pressed="false">ECDF / Kaplan&ndash;Meier</button>
                   </div>
                 </div>
 
