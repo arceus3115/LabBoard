@@ -13,6 +13,16 @@ import numpy as np
 from labboard_fabric.catalog import quote_ident
 from labboard_fabric.exceptions import CatalogNotFoundError
 from labboard_fabric.models import AttributeProfile, DatasetRecord, OrganizedViewDescriptor
+from labboard_fabric.stats_models import (
+    analyze_univariate_distribution,
+    chi2_sf,
+    compare_groups_models,
+    compute_pca_biplot,
+    f_sf,
+    fit_bivariate_models,
+    t_crit_two_sided,
+    t_sf_two_sided,
+)
 from labboard_fabric.visibility_engine import (
     NumericPanel,
     column_box_stats,
@@ -204,41 +214,76 @@ def _groups_payload(
 def _source_trends(
     x: np.ndarray, y: np.ndarray, src: np.ndarray, n_sources: int
 ) -> list[dict[str, Any]]:
-    """Per-source Pearson r + OLS fit on already pair-complete ``x``/``y`` (vectorized)."""
-    valid = src >= 0
-    xs, ys, sc = x[valid], y[valid], src[valid].astype(np.int64)
-    mean_x = float(xs.mean()) if xs.size else 0.0
-    mean_y = float(ys.mean()) if ys.size else 0.0
-    scale_x = float(xs.std()) if xs.size else 0.0
-    scale_y = float(ys.std()) if ys.size else 0.0
-    zx = (xs - mean_x) / scale_x if scale_x > 0.0 else np.zeros_like(xs)
-    zy = (ys - mean_y) / scale_y if scale_y > 0.0 else np.zeros_like(ys)
-    n = np.bincount(sc, minlength=n_sources).astype(np.float64)
-    n_safe = np.maximum(n, 1.0)
-    mx = np.bincount(sc, weights=zx, minlength=n_sources) / n_safe
-    my = np.bincount(sc, weights=zy, minlength=n_sources) / n_safe
-    vx = np.bincount(sc, weights=zx * zx, minlength=n_sources) / n_safe - mx * mx
-    vy = np.bincount(sc, weights=zy * zy, minlength=n_sources) / n_safe - my * my
-    cov = np.bincount(sc, weights=zx * zy, minlength=n_sources) / n_safe - mx * my
+    """Per-source two-pass centered Pearson r + OLS fit on pair-complete ``x``/``y``."""
     out: list[dict[str, Any]] = []
     for k in range(n_sources):
-        fit = n[k] >= 3 and scale_x > 0.0 and scale_y > 0.0 and vx[k] > 1e-12 and vy[k] > 1e-12
-        if not fit:
-            out.append({"n_paired": int(n[k]), "r": None, "slope": None, "intercept": None})
+        sel = src == k
+        nk = int(np.count_nonzero(sel))
+        if nk < 3:
+            out.append({"n_paired": nk, "r": None, "slope": None, "intercept": None})
             continue
-        r = cov[k] / math.sqrt(vx[k] * vy[k])
-        slope = (cov[k] / vx[k]) * (scale_y / scale_x)
-        sub_mean_x = mean_x + scale_x * mx[k]
-        sub_mean_y = mean_y + scale_y * my[k]
+        xk = x[sel]
+        yk = y[sel]
+        if float(xk.max()) == float(xk.min()) or float(yk.max()) == float(yk.min()):
+            out.append({"n_paired": nk, "r": None, "slope": None, "intercept": None})
+            continue
+        mx = float(xk.mean())
+        my = float(yk.mean())
+        dx = xk - mx
+        dy = yk - my
+        sxx = float(dx @ dx)
+        syy = float(dy @ dy)
+        tol_x = (1e-14 * max(1.0, float(np.abs(xk).max()))) ** 2
+        tol_y = (1e-14 * max(1.0, float(np.abs(yk).max()))) ** 2
+        if sxx <= tol_x or syy <= tol_y:
+            out.append({"n_paired": nk, "r": None, "slope": None, "intercept": None})
+            continue
+        sxy = float(dx @ dy)
+        r = sxy / math.sqrt(sxx * syy)
+        slope = sxy / sxx
         out.append(
             {
-                "n_paired": int(n[k]),
+                "n_paired": nk,
                 "r": round(max(-1.0, min(1.0, float(r))), 4),
                 "slope": round(float(slope), 6),
-                "intercept": round(float(sub_mean_y - slope * sub_mean_x), 6),
+                "intercept": round(float(my - slope * mx), 6),
             }
         )
     return out
+
+
+def _source_adjusted_trend(
+    x: np.ndarray, y: np.ndarray, src: np.ndarray, n_sources: int
+) -> dict[str, Any]:
+    """Within-source centered (ANCOVA) partial correlation & common slope across sources."""
+    dx_parts: list[np.ndarray] = []
+    dy_parts: list[np.ndarray] = []
+    for k in range(n_sources):
+        sel = src == k
+        if int(np.count_nonzero(sel)) < 2:
+            continue
+        xk = x[sel]
+        yk = y[sel]
+        dx_parts.append(xk - float(xk.mean()))
+        dy_parts.append(yk - float(yk.mean()))
+    if not dx_parts:
+        return {"partial_r": None, "common_slope": None, "n_effective": 0}
+    dx = np.concatenate(dx_parts)
+    dy = np.concatenate(dy_parts)
+    n_eff = int(dx.size)
+    if n_eff < 3:
+        return {"partial_r": None, "common_slope": None, "n_effective": n_eff}
+    sxx = float(dx @ dx)
+    syy = float(dy @ dy)
+    if sxx <= 1e-24 or syy <= 1e-24:
+        return {"partial_r": None, "common_slope": None, "n_effective": n_eff}
+    sxy = float(dx @ dy)
+    partial_r = max(-1.0, min(1.0, sxy / math.sqrt(sxx * syy)))
+    return {
+        "partial_r": round(float(partial_r), 4),
+        "common_slope": round(float(sxy / sxx), 6),
+        "n_effective": n_eff,
+    }
 
 
 def _simpson_flag(r_pooled: float | None, trends: Sequence[dict[str, Any]]) -> bool:
@@ -529,7 +574,28 @@ def compute_visibility_payload(
             left_cols = {a.column_name for a in all_descriptor_attributes(left_desc)}
         except Exception:  # noqa: BLE001
             left_cols = set()
-        right_cols = [a.column_name for a in all_attrs if a.column_name not in left_cols][:64]
+        # Prioritize right join-key and identifier columns before capping at 64 scanned columns
+        # so matched rows on wide (>64-column) right tables are always detected.
+        sql_row = conn.execute(
+            'SELECT "sql_definition" FROM "_lb_views" WHERE "view_id" = ?',
+            (descriptor.target_id,),
+        ).fetchone()
+        _, right_on_cols = _on_clause_columns(str(sql_row[0]) if sql_row else "")
+        right_on_lower = {c.lower() for c in right_on_cols}
+        all_right_attrs = [a for a in all_attrs if a.column_name not in left_cols]
+        all_right_attrs.sort(
+            key=lambda a: (
+                0
+                if (
+                    a.column_name.lower() in right_on_lower
+                    or a.original_name.lower() in right_on_lower
+                    or any(a.column_name.lower().endswith(f"__{rk}") for rk in right_on_lower)
+                )
+                else (1 if (a.is_candidate_key or a.role == "identifier") else 2),
+                a.column_name,
+            )
+        )
+        right_cols = [a.column_name for a in all_right_attrs][:64]
         link_ident_cols = [c for c in ("_lb_dataset_id", "_lb_source_row") if c in available]
 
     scan_cols: list[str] = [a.column_name for a in numeric_attrs]
@@ -623,26 +689,39 @@ def compute_visibility_payload(
                 continue
             fit = bool(pear["fit"][a, b])
             r_val = _clipped_opt(float(pear["r"][a, b])) if fit else None
+            r_sq = round(r_val * r_val, 4) if r_val is not None else None
+            p_num: float | None = None
+            if r_val is not None and n_pair >= 3:
+                if abs(r_val) >= 1.0:
+                    p_num = 0.0
+                else:
+                    t_r = abs(r_val) * math.sqrt(float(n_pair - 2) / max(1e-300, 1.0 - r_val**2))
+                    p_num = _opt(t_sf_two_sided(t_r, float(n_pair - 2)), 6)
             rho_val = _clipped_opt(float(rho_map.get((a, b), math.nan))) if fit else None
             mx, my = pair_measures[a], pair_measures[b]
-            candidates.append(
-                {
-                    "x_col": mx.column_name,
-                    "x_label": mx.original_name,
-                    "x_unit": mx.unit_hint.normalized_unit,
-                    "y_col": my.column_name,
-                    "y_label": my.original_name,
-                    "y_unit": my.unit_hint.normalized_unit,
-                    "n_paired": n_pair,
-                    "n_excluded_null": n_rows - n_pair,
-                    "fit_available": fit,
-                    "r": r_val,
-                    "spearman_rho": rho_val,
-                    "slope": _opt(float(pear["slope"][a, b]), 6) if fit else None,
-                    "intercept": _opt(float(pear["intercept"][a, b]), 6) if fit else None,
-                    "_ij": (m_cols[a], m_cols[b]),
-                }
-            )
+            n_cens_pair = int(mx.n_censored + my.n_censored)
+            cand_entry: dict[str, Any] = {
+                "x_col": mx.column_name,
+                "x_label": mx.original_name,
+                "x_unit": mx.unit_hint.normalized_unit,
+                "y_col": my.column_name,
+                "y_label": my.original_name,
+                "y_unit": my.unit_hint.normalized_unit,
+                "n_paired": n_pair,
+                "n_excluded_null": n_rows - n_pair,
+                "fit_available": fit,
+                "r": r_val,
+                "r_squared": r_sq,
+                "p_value": p_num,
+                "spearman_rho": rho_val,
+                "slope": _opt(float(pear["slope"][a, b]), 6) if fit else None,
+                "intercept": _opt(float(pear["intercept"][a, b]), 6) if fit else None,
+                "_ij": (m_cols[a], m_cols[b]),
+            }
+            if n_cens_pair > 0:
+                cand_entry["n_censored_excluded"] = n_cens_pair
+                cand_entry["censored_warning"] = True
+            candidates.append(cand_entry)
 
         def _strength(item: dict[str, Any]) -> float:
             r_abs = abs(item["r"]) if item["r"] is not None else -1.0
@@ -684,6 +763,7 @@ def compute_visibility_payload(
                     {"dataset_id": s["dataset_id"], "name": s["name"], **t}
                     for s, t in zip(sources, trends, strict=True)
                 ]
+                item["source_adjusted"] = _source_adjusted_trend(xs, ys, src_sub, len(sources))
                 item["simpson_paradox"] = _simpson_flag(item["r"], trends)
             else:
                 item["points"] = [
@@ -702,7 +782,9 @@ def compute_visibility_payload(
         if n_groups < 2 or not meas_cols_idx:
             continue
         sums = group_sums(panel, meas_cols_idx, codes, n_groups)
-        eta, n_tot, n_nonempty = eta_squared(sums)
+        eta, n_tot, n_nonempty = eta_squared(
+            sums, panel=panel, cols=meas_cols_idx, codes=codes, n_groups=n_groups
+        )
         for k, meas in enumerate(pair_measures):
             if meas.column_name == dim.column_name or n_nonempty[k] < 2 or n_tot[k] <= 0:
                 continue
@@ -721,22 +803,35 @@ def compute_visibility_payload(
         codes, labels = group_data[dim.column_name]
         box = column_box_stats(panel, col_index[meas.column_name], codes, len(labels))
         groups, total, truncated = _groups_payload(box, labels)
-        grouped_associations.append(
-            {
-                "group_col": dim.column_name,
-                "group_label": dim.original_name,
-                "measure_col": meas.column_name,
-                "measure_label": meas.original_name,
-                "measure_unit": meas.unit_hint.normalized_unit,
-                "n_valid": cand["n_valid"],
-                "n_excluded_null": n_rows - cand["n_valid"],
-                "n_groups": len(groups),
-                "total_groups": total,
-                "groups_truncated": truncated,
-                "eta_squared": cand["eta"],
-                "groups": groups,
-            }
-        )
+        df_b = total - 1
+        df_w = cand["n_valid"] - total
+        p_grp: float | None = None
+        if df_b >= 1 and df_w >= 1:
+            eta_v = float(cand["eta"])
+            if eta_v >= 1.0:
+                p_grp = 0.0
+            else:
+                f_val = (eta_v / float(df_b)) / (max(1e-300, 1.0 - eta_v) / float(df_w))
+                p_grp = _opt(f_sf(f_val, float(df_b), float(df_w)), 6)
+        grp_entry: dict[str, Any] = {
+            "group_col": dim.column_name,
+            "group_label": dim.original_name,
+            "measure_col": meas.column_name,
+            "measure_label": meas.original_name,
+            "measure_unit": meas.unit_hint.normalized_unit,
+            "n_valid": cand["n_valid"],
+            "n_excluded_null": n_rows - cand["n_valid"],
+            "n_groups": len(groups),
+            "total_groups": total,
+            "groups_truncated": truncated,
+            "eta_squared": cand["eta"],
+            "p_value": p_grp,
+            "groups": groups,
+        }
+        if meas.n_censored > 0:
+            grp_entry["n_censored_excluded"] = int(meas.n_censored)
+            grp_entry["censored_warning"] = True
+        grouped_associations.append(grp_entry)
 
     # ---- temporal / trend associations ---------------------------------------------------------
     temporal_associations: list[dict[str, Any]] = []
@@ -827,8 +922,29 @@ def compute_visibility_payload(
             n_row_groups, n_col_groups = int((row_tot > 0).sum()), int((col_tot > 0).sum())
             if n_row_groups < 2 or n_col_groups < 2:
                 continue
-            expected = row_tot[obs_idx // gb] * col_tot[obs_idx % gb] / n_valid
-            chi2 = float((obs.astype(np.float64) ** 2 / expected).sum() - n_valid)
+            dof = int((n_row_groups - 1) * (n_col_groups - 1))
+            if table is not None:
+                r_act = row_tot > 0
+                c_act = col_tot > 0
+                obs_mat = table[np.ix_(r_act, c_act)].astype(np.float64)
+                exp_mat = np.outer(
+                    row_tot[r_act].astype(np.float64),
+                    col_tot[c_act].astype(np.float64),
+                ) / float(n_valid)
+                chi2 = float(((obs_mat - exp_mat) ** 2 / exp_mat).sum())
+                low_expected_warning = bool((exp_mat < 5.0).mean() > 0.2 or (exp_mat < 1.0).any())
+            else:
+                expected = (
+                    row_tot[obs_idx // gb].astype(np.float64)
+                    * col_tot[obs_idx % gb].astype(np.float64)
+                    / float(n_valid)
+                )
+                obs_f = obs.astype(np.float64)
+                chi2 = max(
+                    0.0,
+                    float((((obs_f - expected) ** 2) / expected - expected).sum() + float(n_valid)),
+                )
+                low_expected_warning = bool((expected < 5.0).mean() > 0.2 or (expected < 1.0).any())
             min_dim = min(n_row_groups - 1, n_col_groups - 1)
             cramers_v = (
                 round(min(1.0, math.sqrt(max(chi2, 0.0) / (n_valid * min_dim))), 4)
@@ -858,7 +974,11 @@ def compute_visibility_payload(
                     "col_label": b_attr.original_name,
                     "n_valid": n_valid,
                     "n_excluded_null": n_rows - n_valid,
+                    "chi2": round(chi2, 4),
+                    "dof": dof,
+                    "p_value": _opt(chi2_sf(chi2, float(dof)), 6) if dof >= 1 else None,
                     "cramers_v": cramers_v,
+                    "low_expected_warning": low_expected_warning,
                     "total_row_groups": n_row_groups,
                     "total_col_groups": n_col_groups,
                     "rows_truncated": n_row_groups > len(top_rows),
@@ -956,17 +1076,56 @@ def _linkage_diagnostics(
         if col in data:
             matched |= np.fromiter((v is not None for v in data[col]), dtype=bool, count=n_rows)
 
-    # One entry per distinct left row (fan-out duplicates collapsed) when provenance exists.
+    # One entry per distinct left row (fan-out duplicates collapsed) when provenance uniquely
+    # identifies left rows (avoid over-collapsing chained 1:N -> link views or all-NULL rows).
     first_idx = np.arange(n_rows)
     row_counts_per_left: np.ndarray | None = None
     if "_lb_dataset_id" in data and "_lb_source_row" in data and n_rows:
         ds_codes, _, _ = factorize(data["_lb_dataset_id"])
         src_row = to_float_array(data["_lb_source_row"])
-        key = ds_codes.astype(np.float64) * (np.nanmax(src_row) + 2.0) + src_row
-        _, first_idx, _inverse, row_counts_per_left = np.unique(
-            key, return_index=True, return_inverse=True, return_counts=True
-        )
+        if bool(np.isfinite(src_row).all()) and bool((ds_codes >= 0).all()):
+            key = ds_codes.astype(np.float64) * (float(np.max(src_row)) + 2.0) + src_row
+            _, cand_first, _inverse, cand_counts = np.unique(
+                key, return_index=True, return_inverse=True, return_counts=True
+            )
+            expected_left = (
+                diag_model.left_rows
+                if diag_model.left_unmatched_rows > 0
+                or diag_model.result_rows >= diag_model.left_rows
+                else diag_model.left_matched_rows
+            )
+            if cand_first.size in (
+                diag_model.left_rows,
+                diag_model.left_matched_rows,
+                expected_left,
+            ):
+                first_idx = cand_first
+                row_counts_per_left = cand_counts
     left_matched = matched[first_idx]
+
+    pseudorep = bool(diag_model.fan_out_detected and diag_model.result_rows > diag_model.left_rows)
+    if pseudorep:
+        for item in numeric_associations:
+            if item.get("origin_sides") == ["left", "left"]:
+                item["pseudoreplication_warning"] = True
+                xi = col_index.get(item["x_col"])
+                yi = col_index.get(item["y_col"])
+                if xi is not None and yi is not None:
+                    sub_l = panel.mask[first_idx, xi] & panel.mask[first_idx, yi]
+                    if int(np.count_nonzero(sub_l)) >= 3:
+                        lx = panel.x[first_idx[sub_l], xi]
+                        ly = panel.x[first_idx[sub_l], yi]
+                        dx = lx - float(lx.mean())
+                        dy = ly - float(ly.mean())
+                        sxx = float(dx @ dx)
+                        syy = float(dy @ dy)
+                        if sxx > 1e-24 and syy > 1e-24:
+                            item["entity_level_r"] = round(
+                                max(-1.0, min(1.0, float(dx @ dy) / math.sqrt(sxx * syy))), 4
+                            )
+        for item in grouped_associations:
+            if item.get("origin_sides") == ["left", "left"]:
+                item["pseudoreplication_warning"] = True
 
     diagnostics = diag_model.model_dump()
     fields = type(diag_model).model_fields
@@ -1037,6 +1196,7 @@ def _linkage_diagnostics(
     return {
         "diagnostics": diagnostics,
         "cross_link_association_count": cross,
+        "pseudoreplication_warning": pseudorep,
         "attrition_checks": attrition,
     }
 
@@ -1110,4 +1270,598 @@ def compute_entity_overlap_upset_fallback(
         "match_mode": "exact",
         "total_union_entities": len(members),
         "intersections": intersections,
+    }
+
+
+# --------------------------------------------------------------------------- on-demand /model
+
+
+def _stratified_sample_indices(
+    n: int,
+    strata: np.ndarray | None,
+    *,
+    limit: int = 600,
+) -> np.ndarray:
+    """Proportional deterministic sampling across strata so no cohort/dataset is dropped."""
+    if n <= limit:
+        return np.arange(n, dtype=np.int64)
+    if strata is None:
+        return downsample_indices(n, limit=limit)
+    unique_s = np.unique(strata)
+    if unique_s.size <= 1:
+        return downsample_indices(n, limit=limit)
+    picks: list[np.ndarray] = []
+    for sv in unique_s:
+        s_idx = np.flatnonzero(strata == sv)
+        quota = max(1, int(round(limit * (s_idx.size / float(n)))))
+        picks.append(s_idx[downsample_indices(s_idx.size, limit=quota)])
+    merged = np.sort(np.concatenate(picks))
+    if merged.size > limit:
+        merged = merged[downsample_indices(merged.size, limit=limit)]
+    return merged
+
+
+def _density_grid_2d(
+    xs: np.ndarray,
+    ys: np.ndarray,
+    *,
+    nx: int = 18,
+    ny: int = 14,
+) -> dict[str, Any] | None:
+    if xs.size < 800:
+        return None
+    x_min, x_max = float(xs.min()), float(xs.max())
+    y_min, y_max = float(ys.min()), float(ys.max())
+    if x_max <= x_min or y_max <= y_min:
+        return None
+    hist, x_edges, y_edges = np.histogram2d(xs, ys, bins=(nx, ny))
+    max_count = int(hist.max())
+    if max_count <= 0:
+        return None
+    cells: list[list[int]] = []
+    for ix in range(nx):
+        for iy in range(ny):
+            cnt = int(hist[ix, iy])
+            if cnt > 0:
+                cells.append([ix, iy, cnt])
+    return {
+        "nx": nx,
+        "ny": ny,
+        "x_edges": [round(float(v), 6) for v in x_edges],
+        "y_edges": [round(float(v), 6) for v in y_edges],
+        "max_count": max_count,
+        "cells": cells,
+    }
+
+
+def _resolve_attr_map(
+    descriptor: OrganizedViewDescriptor, available: set[str]
+) -> dict[str, AttributeProfile]:
+    return {
+        a.column_name: a
+        for a in all_descriptor_attributes(descriptor)
+        if a.column_name in available
+    }
+
+
+def _left_origin_columns(
+    workspace: FabricWorkspace, descriptor: OrganizedViewDescriptor
+) -> set[str]:
+    if descriptor.kind != "entity_link" or descriptor.link_diagnostics is None:
+        return set()
+    try:
+        left_desc = workspace.describe_for_dashboard(descriptor.link_diagnostics.left_id)
+        return {a.column_name for a in all_descriptor_attributes(left_desc)}
+    except Exception:  # noqa: BLE001
+        return set()
+
+
+def compute_target_model_payload(
+    workspace: FabricWorkspace,
+    target_id: str,
+    *,
+    mode: str,
+    x_col: str | None = None,
+    y_col: str | None = None,
+    group_col: str | None = None,
+    log_x: bool = False,
+    log_y: bool = False,
+) -> dict[str, Any]:
+    """Full-dataset on-demand statistical modeling payload for ``GET /api/targets/<id>/model``."""
+    valid_modes = {"scatter", "grouped", "temporal", "categorical", "pca", "distribution"}
+    if mode not in valid_modes:
+        raise ValueError(f"Unsupported model mode: {mode!r}")
+
+    descriptor = workspace.describe_for_dashboard(target_id)
+    catalog = workspace.catalog
+    conn = catalog.connection
+    relation_name = catalog.get_relation_name(target_id)
+    available = _relation_columns(conn, relation_name)
+    attr_map = _resolve_attr_map(descriptor, available)
+    left_cols = _left_origin_columns(workspace, descriptor)
+    is_fan_out_link = bool(
+        descriptor.kind == "entity_link"
+        and descriptor.link_diagnostics is not None
+        and descriptor.link_diagnostics.fan_out_detected
+        and descriptor.link_diagnostics.result_rows > descriptor.link_diagnostics.left_rows
+    )
+
+    if mode == "scatter":
+        if not x_col or not y_col or x_col not in attr_map or y_col not in attr_map:
+            raise ValueError("scatter mode requires valid x and y column names.")
+        x_attr, y_attr = attr_map[x_col], attr_map[y_col]
+        scan_cols = [x_col, y_col]
+        use_group = bool(group_col and group_col in attr_map)
+        if use_group and group_col is not None:
+            scan_cols.append(group_col)
+        if descriptor.kind == "aligned_union" and "_lb_dataset_id" in available:
+            scan_cols.append("_lb_dataset_id")
+        if "_lb_source_row" in available:
+            scan_cols.append("_lb_source_row")
+        n_rows, data = scan_relation_columns(conn, relation_name, scan_cols)
+        raw_x = to_float_array(data[x_col], text=x_attr.sqlite_type == "TEXT")
+        raw_y = to_float_array(data[y_col], text=y_attr.sqlite_type == "TEXT")
+        paired = np.isfinite(raw_x) & np.isfinite(raw_y)
+        n_excluded_null = int(n_rows - np.count_nonzero(paired))
+        n_excluded_nonpos = 0
+        if log_x or log_y:
+            pos_mask = paired.copy()
+            if log_x:
+                pos_mask &= raw_x > 0.0
+            if log_y:
+                pos_mask &= raw_y > 0.0
+            n_excluded_nonpos = int(np.count_nonzero(paired) - np.count_nonzero(pos_mask))
+            paired = pos_mask
+
+        idx_valid = np.flatnonzero(paired)
+        vx = raw_x[idx_valid]
+        vy = raw_y[idx_valid]
+        tx = np.log10(vx) if log_x else vx
+        ty = np.log10(vy) if log_y else vy
+
+        # Stratification vector: explicit `group`, or source dataset on aligned_union views.
+        strata_codes: np.ndarray | None = None
+        strata_labels: list[str] = []
+        if use_group and group_col is not None:
+            g_all, g_labels, _ = factorize(data[group_col])
+            strata_codes = g_all[idx_valid]
+            strata_labels = g_labels
+        elif descriptor.kind == "aligned_union" and "_lb_dataset_id" in data:
+            s_all, s_labels, _ = factorize(data["_lb_dataset_id"])
+            ordered_ids = list(dict.fromkeys([*descriptor.source_dataset_ids, *s_labels]))
+            remap = np.array([ordered_ids.index(lab) for lab in s_labels], dtype=np.int32)
+            s_mapped = (
+                np.where(s_all >= 0, remap[np.maximum(s_all, 0)], -1).astype(np.int32)
+                if remap.size
+                else np.full(n_rows, -1, dtype=np.int32)
+            )
+            strata_codes = s_mapped[idx_valid]
+            for ds_id in ordered_ids:
+                rec = _try_get_dataset(workspace, ds_id)
+                strata_labels.append(rec.name if rec is not None else ds_id)
+
+        fit_res = fit_bivariate_models(tx, ty)
+        # Spearman rho on full paired finite set.
+        spearman_rho: float | None = None
+        if tx.size >= 3:
+            sub_panel = NumericPanel([tx, ty], int(tx.size))
+            rho_arr = sub_panel.spearman_pairs([(0, 1)])
+            spearman_rho = _clipped_opt(float(rho_arr[0]))
+
+        pick = _stratified_sample_indices(int(tx.size), strata_codes, limit=600)
+        src_rows = data.get("_lb_source_row")
+        points = [
+            [
+                round(float(tx[int(i)]), 6),
+                round(float(ty[int(i)]), 6),
+                int(strata_codes[int(i)]) if strata_codes is not None else -1,
+                src_rows[int(idx_valid[int(i)])]
+                if src_rows is not None
+                else int(idx_valid[int(i)]) + 1,
+                round(float(vx[int(i)]), 6),
+                round(float(vy[int(i)]), 6),
+            ]
+            for i in pick
+        ]
+        source_trends = None
+        source_adjusted = None
+        if strata_codes is not None and len(strata_labels) >= 2:
+            raw_trends = _source_trends(tx, ty, strata_codes, len(strata_labels))
+            source_trends = [
+                {"label": strata_labels[k], **raw_trends[k]} for k in range(len(strata_labels))
+            ]
+            source_adjusted = _source_adjusted_trend(tx, ty, strata_codes, len(strata_labels))
+
+        is_left_only = bool(left_cols and x_col in left_cols and y_col in left_cols)
+        return {
+            "mode": "scatter",
+            "target_id": target_id,
+            "x_col": x_col,
+            "y_col": y_col,
+            "x_label": x_attr.original_name,
+            "y_label": y_attr.original_name,
+            "log_x": log_x,
+            "log_y": log_y,
+            "total_rows": n_rows,
+            "n_paired": int(tx.size),
+            "n_excluded_null": n_excluded_null,
+            "n_excluded_nonpositive": n_excluded_nonpos,
+            "spearman_rho": spearman_rho,
+            "strata_labels": strata_labels,
+            "points": points,
+            "points_sampled": len(points) < int(tx.size),
+            "density_grid": _density_grid_2d(tx, ty),
+            "source_trends": source_trends,
+            "source_adjusted": source_adjusted,
+            "pseudoreplication_warning": bool(is_fan_out_link and is_left_only),
+            "censored_warning": bool(x_attr.n_censored > 0 or y_attr.n_censored > 0),
+            "n_censored_excluded": int(x_attr.n_censored + y_attr.n_censored),
+            **fit_res,
+        }
+
+    if mode == "grouped":
+        if not x_col or not y_col or x_col not in attr_map or y_col not in attr_map:
+            raise ValueError("grouped mode requires valid x (group) and y (measure) columns.")
+        g_attr, m_attr = attr_map[x_col], attr_map[y_col]
+        scan_cols = [x_col, y_col]
+        if "_lb_source_row" in available:
+            scan_cols.append("_lb_source_row")
+        n_rows, data = scan_relation_columns(conn, relation_name, scan_cols)
+        codes, labels, _ = factorize(data[x_col])
+        vals = to_float_array(data[y_col], text=m_attr.sqlite_type == "TEXT")
+        # Order labels naturally when not truncated so charts read cleanly.
+        order_idx = sorted(range(len(labels)), key=lambda i: _natural_group_sort_key(labels[i]))
+        remap_l = np.empty(len(labels), dtype=np.int32)
+        for new_i, old_i in enumerate(order_idx):
+            remap_l[old_i] = new_i
+        ordered_labels = [labels[i] for i in order_idx]
+        ordered_codes = (
+            np.where(codes >= 0, remap_l[np.maximum(codes, 0)], -1).astype(np.int32)
+            if remap_l.size
+            else codes
+        )
+        res = compare_groups_models(
+            vals, ordered_codes, ordered_labels, max_shown_groups=MAX_SHOWN_GROUPS
+        )
+        # Per-group strided strip points (<= 60 per displayed group).
+        src_rows = data.get("_lb_source_row")
+        strip_points: dict[str, list[list[Any]]] = {}
+        label_to_code = {lab: idx for idx, lab in enumerate(ordered_labels)}
+        finite_m = np.isfinite(vals)
+        for grp in res["groups"]:
+            g_name = grp["group"]
+            gc = label_to_code[g_name]
+            idx_g = np.flatnonzero((ordered_codes == gc) & finite_m)
+            pick = downsample_indices(int(idx_g.size), limit=60)
+            strip_points[g_name] = [
+                [
+                    round(float(vals[int(idx_g[int(k)])]), 6),
+                    src_rows[int(idx_g[int(k)])]
+                    if src_rows is not None
+                    else int(idx_g[int(k)]) + 1,
+                ]
+                for k in pick
+            ]
+        is_left_only = bool(left_cols and x_col in left_cols and y_col in left_cols)
+        return {
+            "mode": "grouped",
+            "target_id": target_id,
+            "group_col": x_col,
+            "group_label": g_attr.original_name,
+            "measure_col": y_col,
+            "measure_label": m_attr.original_name,
+            "total_rows": n_rows,
+            "n_excluded_null": n_rows - int(res["n_valid"]),
+            "strip_points": strip_points,
+            "pseudoreplication_warning": bool(is_fan_out_link and is_left_only),
+            "censored_warning": bool(m_attr.n_censored > 0),
+            "n_censored_excluded": int(m_attr.n_censored),
+            **res,
+        }
+
+    if mode == "temporal":
+        if not x_col or not y_col or x_col not in attr_map or y_col not in attr_map:
+            raise ValueError("temporal mode requires valid x (time) and y (measure) columns.")
+        t_attr, m_attr = attr_map[x_col], attr_map[y_col]
+        scan_cols = [x_col, y_col]
+        use_group = bool(group_col and group_col in attr_map)
+        if use_group and group_col is not None:
+            scan_cols.append(group_col)
+        n_rows, data = scan_relation_columns(conn, relation_name, scan_cols)
+        vals = to_float_array(data[y_col], text=m_attr.sqlite_type == "TEXT")
+        parsed_pts = [_parse_temporal_point(v, t_attr.logical_type) for v in data[x_col]]
+        g_codes, g_labels = (
+            (factorize(data[group_col])[:2])
+            if (use_group and group_col is not None)
+            else (np.zeros(n_rows, dtype=np.int32), ["Overall Mean"])
+        )
+        # Keep top 6 groups by count when stratified.
+        if use_group and len(g_labels) > 6:
+            cnts = np.bincount(g_codes[g_codes >= 0], minlength=len(g_labels))
+            top_g = sorted(
+                range(len(g_labels)), key=lambda i: (-int(cnts[i]), g_labels[i].lower())
+            )[:6]
+        else:
+            top_g = list(range(len(g_labels)))
+
+        series_out: list[dict[str, Any]] = []
+        n_valid_total = 0
+        for g_idx in top_g:
+            by_t: dict[float, tuple[str, list[float]]] = {}
+            flat_t: list[float] = []
+            flat_y: list[float] = []
+            for row_i in range(n_rows):
+                if int(g_codes[row_i]) != g_idx:
+                    continue
+                tp = parsed_pts[row_i]
+                yv = float(vals[row_i])
+                if tp is None or not math.isfinite(yv):
+                    continue
+                tx_num, t_lbl = tp
+                if tx_num not in by_t:
+                    by_t[tx_num] = (t_lbl, [])
+                by_t[tx_num][1].append(yv)
+                flat_t.append(tx_num)
+                flat_y.append(yv)
+            if len(by_t) < 2:
+                continue
+            n_valid_total += len(flat_y)
+            ordered_t = sorted(by_t.items(), key=lambda kv: kv[0])
+            pts: list[dict[str, Any]] = []
+            prev_x: float | None = None
+            prev_mean: float | None = None
+            for tx_num, (t_lbl, ys_list) in ordered_t:
+                arr = np.asarray(ys_list, dtype=np.float64)
+                nt = int(arr.size)
+                mean = float(arr.mean())
+                sd = float(np.std(arr, ddof=1)) if nt >= 2 else 0.0
+                sem = sd / math.sqrt(float(nt)) if nt >= 2 else 0.0
+                if nt >= 2 and sem > 0.0:
+                    tc = t_crit_two_sided(float(nt - 1), 0.05)
+                    ci_lo, ci_hi = mean - tc * sem, mean + tc * sem
+                else:
+                    ci_lo = ci_hi = mean
+                q25, med, q75 = (float(q) for q in np.percentile(arr, (25.0, 50.0, 75.0)))
+                rate: float | None = None
+                if prev_x is not None and prev_mean is not None and tx_num > prev_x:
+                    rate = (mean - prev_mean) / (tx_num - prev_x)
+                pts.append(
+                    {
+                        "x": tx_num,
+                        "x_label": t_lbl,
+                        "n": nt,
+                        "mean": _rf(mean, 6),
+                        "sd": _rf(sd, 6),
+                        "sem": _rf(sem, 6),
+                        "ci95_low": _rf(ci_lo, 6),
+                        "ci95_high": _rf(ci_hi, 6),
+                        "median": _rf(med, 6),
+                        "q25": _rf(q25, 6),
+                        "q75": _rf(q75, 6),
+                        "rate_of_change": _opt(rate, 6) if rate is not None else None,
+                    }
+                )
+                prev_x, prev_mean = tx_num, mean
+
+            rho_val: float | None = None
+            rho_p: float | None = None
+            if len(flat_t) >= 3:
+                sp = NumericPanel(
+                    [np.asarray(flat_t, dtype=np.float64), np.asarray(flat_y, dtype=np.float64)],
+                    len(flat_t),
+                )
+                rho_val = _clipped_opt(float(sp.spearman_pairs([(0, 1)])[0]))
+                if rho_val is not None:
+                    if abs(rho_val) >= 1.0:
+                        rho_p = 0.0
+                    else:
+                        tr = abs(rho_val) * math.sqrt(
+                            float(len(flat_t) - 2) / max(1e-300, 1.0 - rho_val**2)
+                        )
+                        rho_p = _opt(t_sf_two_sided(tr, float(len(flat_t) - 2)), 6)
+            series_out.append(
+                {
+                    "name": g_labels[g_idx],
+                    "n_obs": len(flat_y),
+                    "trend_rho": rho_val,
+                    "trend_p_value": rho_p,
+                    "points": pts,
+                }
+            )
+        return {
+            "mode": "temporal",
+            "target_id": target_id,
+            "time_col": x_col,
+            "time_label": t_attr.original_name,
+            "measure_col": y_col,
+            "measure_label": m_attr.original_name,
+            "total_rows": n_rows,
+            "n_valid": n_valid_total,
+            "n_excluded_null": max(0, n_rows - n_valid_total),
+            "series": series_out,
+        }
+
+    if mode == "categorical":
+        if not x_col or not y_col or x_col not in attr_map or y_col not in attr_map:
+            raise ValueError("categorical mode requires valid x and y columns.")
+        r_attr, c_attr = attr_map[x_col], attr_map[y_col]
+        n_rows, data = scan_relation_columns(conn, relation_name, [x_col, y_col])
+        ca, la, _ = factorize(data[x_col])
+        cb, lb, _ = factorize(data[y_col])
+        valid = (ca >= 0) & (cb >= 0)
+        n_valid = int(np.count_nonzero(valid))
+        if n_valid == 0:
+            return {
+                "mode": "categorical",
+                "target_id": target_id,
+                "row_col": x_col,
+                "col_col": y_col,
+                "n_valid": 0,
+                "col_keys": [],
+                "matrix": [],
+            }
+        ga, gb = len(la), len(lb)
+        joint = ca[valid].astype(np.int64) * gb + cb[valid]
+        if ga * gb <= 2_000_000:
+            table = np.bincount(joint, minlength=ga * gb).reshape(ga, gb)
+            row_tot, col_tot = table.sum(axis=1), table.sum(axis=0)
+            r_act, c_act = row_tot > 0, col_tot > 0
+            obs_mat = table[np.ix_(r_act, c_act)].astype(np.float64)
+            exp_mat = np.outer(
+                row_tot[r_act].astype(np.float64), col_tot[c_act].astype(np.float64)
+            ) / float(n_valid)
+            chi2 = float(((obs_mat - exp_mat) ** 2 / exp_mat).sum())
+            low_exp = bool((exp_mat < 5.0).mean() > 0.2 or (exp_mat < 1.0).any())
+        else:
+            obs_idx, obs = np.unique(joint, return_counts=True)
+            row_tot = np.bincount(ca[valid], minlength=ga)
+            col_tot = np.bincount(cb[valid], minlength=gb)
+            exp_nz = (
+                row_tot[obs_idx // gb].astype(np.float64)
+                * col_tot[obs_idx % gb].astype(np.float64)
+                / float(n_valid)
+            )
+            obs_f = obs.astype(np.float64)
+            chi2 = max(
+                0.0,
+                float((((obs_f - exp_nz) ** 2) / exp_nz - exp_nz).sum() + float(n_valid)),
+            )
+            low_exp = bool((exp_nz < 5.0).mean() > 0.2 or (exp_nz < 1.0).any())
+            table = None
+
+        n_rg, n_cg = int((row_tot > 0).sum()), int((col_tot > 0).sum())
+        dof = max(0, (n_rg - 1) * (n_cg - 1))
+        min_dim = min(n_rg - 1, n_cg - 1)
+        cramers_v = (
+            round(min(1.0, math.sqrt(max(chi2, 0.0) / (n_valid * min_dim))), 4)
+            if min_dim > 0
+            else 0.0
+        )
+        top_rows = sorted(
+            (g for g in range(ga) if row_tot[g] > 0),
+            key=lambda g: (-int(row_tot[g]), _natural_group_sort_key(la[g])),
+        )[:12]
+        top_cols = sorted(
+            (g for g in range(gb) if col_tot[g] > 0),
+            key=lambda g: (-int(col_tot[g]), _natural_group_sort_key(lb[g])),
+        )[:10]
+        lookup = (
+            None if table is not None else dict(zip(obs_idx.tolist(), obs.tolist(), strict=True))
+        )
+        matrix_out: list[dict[str, Any]] = []
+        for rg in top_rows:
+            counts_d: dict[str, int] = {}
+            std_res_d: dict[str, float] = {}
+            rt = float(row_tot[rg])
+            for cg in top_cols:
+                cnt = (
+                    int(table[rg, cg])
+                    if table is not None
+                    else int((lookup or {}).get(rg * gb + cg, 0))
+                )
+                ct = float(col_tot[cg])
+                exp_v = (rt * ct) / float(n_valid)
+                denom_z = math.sqrt(
+                    max(
+                        1e-12,
+                        exp_v * max(1e-12, 1.0 - rt / n_valid) * max(1e-12, 1.0 - ct / n_valid),
+                    )
+                )
+                std_z = (cnt - exp_v) / denom_z
+                counts_d[lb[cg]] = cnt
+                std_res_d[lb[cg]] = round(std_z, 3)
+            matrix_out.append(
+                {
+                    "row": la[rg],
+                    "total": int(row_tot[rg]),
+                    "counts": counts_d,
+                    "std_residuals": std_res_d,
+                }
+            )
+        return {
+            "mode": "categorical",
+            "target_id": target_id,
+            "row_col": x_col,
+            "row_label": r_attr.original_name,
+            "col_col": y_col,
+            "col_label": c_attr.original_name,
+            "n_valid": n_valid,
+            "n_excluded_null": n_rows - n_valid,
+            "chi2": round(chi2, 4),
+            "dof": dof,
+            "p_value": _opt(chi2_sf(chi2, float(dof)), 6) if dof >= 1 else None,
+            "cramers_v": cramers_v,
+            "low_expected_warning": low_exp,
+            "total_row_groups": n_rg,
+            "total_col_groups": n_cg,
+            "rows_truncated": n_rg > len(top_rows),
+            "cols_truncated": n_cg > len(top_cols),
+            "col_keys": [lb[g] for g in top_cols],
+            "matrix": matrix_out,
+        }
+
+    if mode == "pca":
+        measures = [
+            a
+            for a in all_descriptor_attributes(descriptor)
+            if a.column_name in available
+            and a.role != "identifier"
+            and (
+                a.role == "measure"
+                or a.numeric_summary is not None
+                or a.censored_numeric_summary is not None
+            )
+        ]
+        scan_cols = [m.column_name for m in measures[:24]]
+        use_group = bool(group_col and group_col in attr_map)
+        if use_group and group_col is not None:
+            scan_cols.append(group_col)
+        elif descriptor.kind == "aligned_union" and "_lb_dataset_id" in available:
+            scan_cols.append("_lb_dataset_id")
+        if "_lb_source_row" in available:
+            scan_cols.append("_lb_source_row")
+        n_rows, data = scan_relation_columns(conn, relation_name, scan_cols)
+        use_measures = measures[:24]
+        arrs = [
+            to_float_array(data[m.column_name], text=m.sqlite_type == "TEXT") for m in use_measures
+        ]
+        mat = np.column_stack(arrs) if arrs and n_rows > 0 else np.empty((0, 0), dtype=np.float64)
+        mask = np.isfinite(mat)
+        g_codes: np.ndarray | None = None
+        g_labels: list[str] = []
+        if use_group and group_col is not None:
+            g_codes, g_labels, _ = factorize(data[group_col])
+        elif descriptor.kind == "aligned_union" and "_lb_dataset_id" in data:
+            g_codes, s_labs, _ = factorize(data["_lb_dataset_id"])
+            g_labels = [
+                (_try_get_dataset(workspace, d).name if _try_get_dataset(workspace, d) else d)
+                for d in s_labs
+            ]
+        pca = compute_pca_biplot(
+            mat,
+            mask,
+            [m.column_name for m in use_measures],
+            [m.original_name for m in use_measures],
+            group_codes=g_codes,
+            group_labels=g_labels,
+            source_rows=data.get("_lb_source_row"),
+        )
+        return {"mode": "pca", "target_id": target_id, "total_rows": n_rows, **pca}
+
+    # mode == "distribution"
+    if not x_col or x_col not in attr_map:
+        raise ValueError("distribution mode requires a valid x column name.")
+    d_attr = attr_map[x_col]
+    n_rows, data = scan_relation_columns(conn, relation_name, [x_col])
+    dist = analyze_univariate_distribution(
+        data[x_col],
+        is_text_censored=d_attr.sqlite_type == "TEXT",
+    )
+    return {
+        "mode": "distribution",
+        "target_id": target_id,
+        "column_name": x_col,
+        "original_name": d_attr.original_name,
+        "total_rows": n_rows,
+        **dist,
     }

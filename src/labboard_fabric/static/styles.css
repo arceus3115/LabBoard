@@ -1435,3 +1435,47 @@ progress::-moz-progress-bar {
 .diag-note .pill {
   margin-inline-end: 0.3rem;
 }
+
+/* STATISTICAL MODELING & DIAGNOSTIC CONTROLS */
+.view-switches-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.view-switches-row button[aria-pressed="true"] {
+  background: var(--invert-bg);
+  color: var(--invert-ink);
+  border-color: var(--border);
+}
+
+.inference-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem 0.65rem;
+  padding: 0.55rem 0.75rem;
+  border: 1.5px solid var(--border);
+  background: var(--surface-alt);
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  overflow-wrap: anywhere;
+}
+
+.inference-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  color: var(--ink);
+}
+
+.posthoc-wrap {
+  margin-block-start: 0.85rem;
+  padding-block-start: 0.75rem;
+  border-block-start: 1.5px solid var(--border-subtle);
+}
+
+.posthoc-heading {
+  margin: 0 0 0.45rem;
+}

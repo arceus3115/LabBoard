@@ -26,6 +26,26 @@
   const MAX_GROUPS_SHOWN = 10;
   const MAX_POINTS_PER_GROUP = 60;
 
+  const TREND_MODEL_OPTIONS = [
+    { value: "auto", label: "Auto (Best AIC)" },
+    { value: "ols_linear", label: "OLS Linear" },
+    { value: "theil_sen_robust", label: "Theil–Sen Robust" },
+    { value: "polynomial_quadratic", label: "Polynomial (Quadratic)" },
+    { value: "polynomial_cubic", label: "Polynomial (Cubic)" },
+    { value: "lowess", label: "LOWESS Smoother" },
+    { value: "log_linear", label: "Log-Linear" },
+    { value: "power_law", label: "Power Law" },
+    { value: "exponential", label: "Exponential" },
+    { value: "four_param_logistic", label: "4PL Dose-Response" },
+    { value: "none", label: "None (Scatter Only)" },
+  ];
+  const ERROR_MODE_OPTIONS = [
+    { value: "ci95", label: "Mean ± 95% CI" },
+    { value: "sd", label: "Mean ± 1 SD" },
+    { value: "sem", label: "Mean ± 1 SEM" },
+    { value: "violin_box", label: "Violin KDE + IQR Box" },
+  ];
+
   const state = {
     workspace: null,
     activeTargetId: null,
@@ -37,7 +57,22 @@
     showOverlay: true,
     logX: false,
     logY: false,
+    trendModel: "auto",
+    errorMode: "ci95",
+    showResiduals: false,
+    showDensityGrid: false,
+    showDerivative: false,
+    showCatHeatmap: false,
+    distMode: "hist",
     distCol: "",
+    modelReqSeq: 0,
+    modelAbortCtl: null,
+    activeModelKey: "",
+    activeModelData: null,
+    distReqSeq: 0,
+    distAbortCtl: null,
+    distModelKey: "",
+    distModelData: null,
     rowsOffset: 0,
     rowsLimit: 50,
     themeIdx: 0,
@@ -80,12 +115,20 @@
     modeTemporal: document.getElementById("mode-temporal"),
     modeCategoricalWrap: document.getElementById("mode-categorical-wrap"),
     modeCategorical: document.getElementById("mode-categorical"),
+    modePcaWrap: document.getElementById("mode-pca-wrap"),
+    modePca: document.getElementById("mode-pca"),
+    assocXWrap: document.getElementById("assoc-x-wrap"),
     assocXLabel: document.getElementById("assoc-x-label"),
     assocXSelect: document.getElementById("assoc-x-select"),
+    assocYWrap: document.getElementById("assoc-y-wrap"),
     assocYLabel: document.getElementById("assoc-y-label"),
     assocYSelect: document.getElementById("assoc-y-select"),
     scatterShapeWrap: document.getElementById("scatter-shape-wrap"),
     assocShapeSelect: document.getElementById("assoc-shape-select"),
+    trendModelWrap: document.getElementById("trend-model-wrap"),
+    assocTrendModel: document.getElementById("assoc-trend-model"),
+    errorModeWrap: document.getElementById("error-mode-wrap"),
+    assocErrorMode: document.getElementById("assoc-error-mode"),
     assocOverlayWrap: document.getElementById("assoc-overlay-wrap"),
     assocOverlayToggle: document.getElementById("assoc-overlay-toggle"),
     assocOverlayLabel: document.getElementById("assoc-overlay-label"),
@@ -94,11 +137,21 @@
     assocLogX: document.getElementById("assoc-log-x"),
     logYWrap: document.getElementById("log-y-wrap"),
     assocLogY: document.getElementById("assoc-log-y"),
+    assocViewSwitches: document.getElementById("assoc-view-switches"),
+    btnToggleResiduals: document.getElementById("btn-toggle-residuals"),
+    btnToggleDensity: document.getElementById("btn-toggle-density"),
+    btnToggleDerivative: document.getElementById("btn-toggle-derivative"),
+    btnToggleHeatmap: document.getElementById("btn-toggle-heatmap"),
+    assocInferenceStrip: document.getElementById("assoc-inference-strip"),
     assocSvgHost: document.getElementById("assoc-svg-host"),
     assocFigcaption: document.getElementById("assoc-figcaption"),
     assocSummaryTable: document.getElementById("assoc-summary-table"),
+    assocPosthocWrap: document.getElementById("assoc-posthoc-wrap"),
+    assocPosthocTable: document.getElementById("assoc-posthoc-table"),
     distRoleBadge: document.getElementById("dist-role-badge"),
     distColSelect: document.getElementById("dist-col-select"),
+    btnDistHist: document.getElementById("btn-dist-hist"),
+    btnDistEcdf: document.getElementById("btn-dist-ecdf"),
     kpiTotal: document.getElementById("kpi-total"),
     kpiValid: document.getElementById("kpi-valid"),
     kpiZero: document.getElementById("kpi-zero"),
@@ -195,6 +248,14 @@
     if (abs >= 10000 || abs < 0.001) return value.toExponential(2);
     if (Number.isInteger(value)) return String(value);
     return Number(value.toFixed(3)).toString();
+  }
+
+  function fmtP(p) {
+    if (p === null || p === undefined || Number.isNaN(p)) {
+      return "--";
+    }
+    if (p < 0.0001) return "< 0.0001";
+    return Number(p).toFixed(4);
   }
 
   function formatAttrLabel(attr) {
@@ -1007,6 +1068,10 @@
       });
       state.activeTargetId = null;
       state.visibility = null;
+      state.activeModelKey = "";
+      state.activeModelData = null;
+      state.distModelKey = "";
+      state.distModelData = null;
       state.alignPlan = null;
       state.linkPlan = null;
       state.seenWarningKeys.clear();
@@ -1115,6 +1180,18 @@
   async function selectTarget(targetId, signal = null) {
     state.activeTargetId = targetId;
     state.rowsOffset = 0;
+    state.activeModelKey = "";
+    state.activeModelData = null;
+    state.distModelKey = "";
+    state.distModelData = null;
+    if (state.modelAbortCtl) {
+      state.modelAbortCtl.abort();
+      state.modelAbortCtl = null;
+    }
+    if (state.distAbortCtl) {
+      state.distAbortCtl.abort();
+      state.distAbortCtl = null;
+    }
     renderTargetRail();
     try {
       const fetchOpts = signal ? { signal } : {};
@@ -1172,6 +1249,15 @@
 
     state.logX = false;
     state.logY = false;
+    state.trendModel = "auto";
+    state.showResiduals = false;
+    state.showDensityGrid = false;
+    state.showDerivative = false;
+    state.showCatHeatmap = false;
+    state.activeModelKey = "";
+    state.activeModelData = null;
+    state.distModelKey = "";
+    state.distModelData = null;
 
     // Pick best initial mode & columns from backend-ranked associations.
     if (vis.grouped_associations.length > 0) {
@@ -1287,6 +1373,73 @@
     el.logControlsWrap.hidden = !showLogX && !showLogY;
   }
 
+  function updateViewSwitchButtons() {
+    const mode = state.assocMode;
+    const model = getActiveModelIfCurrent();
+    const hasDensity = Boolean(
+      mode === "scatter" &&
+        ((model && model.density_grid) ||
+          (state.visibility && state.visibility.descriptor && state.visibility.descriptor.row_count >= 800))
+    );
+    const showRes = mode === "scatter";
+    const showDeriv = mode === "temporal";
+    const showHeat = mode === "categorical";
+    if (!showRes) state.showResiduals = false;
+    if (!hasDensity) state.showDensityGrid = false;
+    if (!showDeriv) state.showDerivative = false;
+    if (!showHeat) state.showCatHeatmap = false;
+
+    if (el.btnToggleResiduals) {
+      el.btnToggleResiduals.hidden = !showRes;
+      el.btnToggleResiduals.setAttribute("aria-pressed", state.showResiduals ? "true" : "false");
+    }
+    if (el.btnToggleDensity) {
+      el.btnToggleDensity.hidden = !hasDensity;
+      el.btnToggleDensity.setAttribute("aria-pressed", state.showDensityGrid ? "true" : "false");
+    }
+    if (el.btnToggleDerivative) {
+      el.btnToggleDerivative.hidden = !showDeriv;
+      el.btnToggleDerivative.setAttribute("aria-pressed", state.showDerivative ? "true" : "false");
+    }
+    if (el.btnToggleHeatmap) {
+      el.btnToggleHeatmap.hidden = !showHeat;
+      el.btnToggleHeatmap.setAttribute("aria-pressed", state.showCatHeatmap ? "true" : "false");
+    }
+    if (el.assocViewSwitches) {
+      el.assocViewSwitches.hidden = !(showRes || hasDensity || showDeriv || showHeat);
+    }
+  }
+
+  function refreshTrendModelOptions(modelData = null) {
+    if (!el.assocTrendModel) return;
+    const rec = modelData && modelData.recommended_model ? modelData.recommended_model : null;
+    const modelsMap = (modelData && modelData.models) || null;
+    const opts = TREND_MODEL_OPTIONS.map((opt) => {
+      if (opt.value === "auto") {
+        const recObj = rec && modelsMap && modelsMap[rec] ? modelsMap[rec] : null;
+        return {
+          value: "auto",
+          label: recObj ? `Auto (${recObj.label})` : "Auto (Best AIC)",
+        };
+      }
+      if (opt.value === "none") return opt;
+      if (modelsMap) {
+        const m = modelsMap[opt.value];
+        if (!m || m.available === false) {
+          return { value: opt.value, label: `${opt.label} (n/a)` };
+        }
+        const r2Txt =
+          m.r_squared !== null && m.r_squared !== undefined ? ` · R²=${m.r_squared.toFixed(2)}` : "";
+        return { value: opt.value, label: `${opt.label}${r2Txt}` };
+      }
+      return opt;
+    });
+    if (!opts.some((o) => o.value === state.trendModel)) {
+      state.trendModel = "auto";
+    }
+    populateSelect(el.assocTrendModel, opts, state.trendModel);
+  }
+
   function syncAssocControls() {
     if (!state.visibility) return;
     const desc = state.visibility.descriptor;
@@ -1297,8 +1450,10 @@
 
     const hasTemporal = temporals.length > 0 && measures.length > 0;
     const hasCategorical = groupables.length >= 2;
+    const hasPca = measures.length >= 3;
     el.modeTemporalWrap.hidden = !hasTemporal;
     el.modeCategoricalWrap.hidden = !hasCategorical;
+    if (el.modePcaWrap) el.modePcaWrap.hidden = !hasPca;
 
     if (state.assocMode === "temporal" && !hasTemporal) {
       state.assocMode = measures.length > 0 ? "grouped" : "categorical";
@@ -1306,18 +1461,30 @@
     if (state.assocMode === "categorical" && !hasCategorical && measures.length > 0) {
       state.assocMode = "grouped";
     }
+    if (state.assocMode === "pca" && !hasPca) {
+      state.assocMode = measures.length > 0 ? "grouped" : "categorical";
+    }
 
     el.modeGrouped.checked = state.assocMode === "grouped";
     el.modeScatter.checked = state.assocMode === "scatter";
     el.modeTemporal.checked = state.assocMode === "temporal";
     el.modeCategorical.checked = state.assocMode === "categorical";
+    if (el.modePca) el.modePca.checked = state.assocMode === "pca";
+
+    if (el.assocXWrap) el.assocXWrap.hidden = state.assocMode === "pca";
+    if (el.assocYWrap) el.assocYWrap.hidden = state.assocMode === "pca";
+    if (el.trendModelWrap) el.trendModelWrap.hidden = state.assocMode !== "scatter";
+    if (el.errorModeWrap) el.errorModeWrap.hidden = state.assocMode !== "grouped";
 
     if (state.assocMode === "grouped") {
       el.assocXLabel.textContent = "Group Axis";
       el.assocYLabel.textContent = "Y Axis (Measure)";
       el.scatterShapeWrap.hidden = true;
       el.assocOverlayWrap.hidden = false;
-      el.assocOverlayLabel.textContent = "Show Mean ± SD Bar & Whisker";
+      el.assocOverlayLabel.textContent = "Show Uncertainty / Shape Overlay";
+      if (el.assocErrorMode) {
+        populateSelect(el.assocErrorMode, ERROR_MODE_OPTIONS, state.errorMode);
+      }
       const xOpts = (groupables.length > 0 ? groupables : attrs).map((a) => ({
         value: a.column_name,
         label: `${a.original_name} (${a.n_distinct} groups)`,
@@ -1340,7 +1507,8 @@
       el.assocYLabel.textContent = "Y Axis (Measure)";
       el.scatterShapeWrap.hidden = false;
       el.assocOverlayWrap.hidden = false;
-      el.assocOverlayLabel.textContent = "Show OLS Linear Trend";
+      el.assocOverlayLabel.textContent = "Show Trend Model & 95% CI";
+      refreshTrendModelOptions(getActiveModelIfCurrent());
       const mOpts = (measures.length > 0 ? measures : attrs).map((a) => ({
         value: a.column_name,
         label: formatAttrLabel(a),
@@ -1360,7 +1528,7 @@
       el.assocYLabel.textContent = "Y Axis (Measure)";
       el.scatterShapeWrap.hidden = false;
       el.assocOverlayWrap.hidden = false;
-      el.assocOverlayLabel.textContent = "Show Observation Points";
+      el.assocOverlayLabel.textContent = "Show Mean ± 95% CI Band";
       const tOpts = temporals.map((a) => ({
         value: a.column_name,
         label: `${a.original_name} (${a.n_distinct} steps)`,
@@ -1378,6 +1546,10 @@
         state.assocY = finalY[0].value;
       }
       populateSelect(el.assocYSelect, finalY, state.assocY);
+    } else if (state.assocMode === "pca") {
+      el.scatterShapeWrap.hidden = false;
+      el.assocOverlayWrap.hidden = false;
+      el.assocOverlayLabel.textContent = "Show Attribute Loading Vectors";
     } else {
       el.assocXLabel.textContent = "Row Category";
       el.assocYLabel.textContent = "Column Category";
@@ -1400,7 +1572,11 @@
     const shapeOpts = [
       { value: "", label: "None (Overall)" },
       ...groupables
-        .filter((a) => a.n_distinct <= 4 && a.column_name !== state.assocX && a.column_name !== state.assocY)
+        .filter(
+          (a) =>
+            a.n_distinct <= 6 &&
+            (state.assocMode === "pca" || (a.column_name !== state.assocX && a.column_name !== state.assocY))
+        )
         .map((a) => ({ value: a.column_name, label: `${a.original_name} (${a.n_distinct} groups)` })),
     ];
     if (!shapeOpts.some((o) => o.value === state.assocShape)) {
@@ -1408,6 +1584,7 @@
     }
     populateSelect(el.assocShapeSelect, shapeOpts, state.assocShape);
     updateLogScaleControls();
+    updateViewSwitchButtons();
   }
 
   function updateCrossLinkToggle() {
@@ -1628,9 +1805,155 @@
     svg.appendChild(shape);
   }
 
-  function renderAssociationGraph() {
+  function buildModelCacheKey() {
+    return JSON.stringify([
+      state.activeTargetId || "",
+      state.assocMode || "",
+      state.assocMode === "pca" ? "" : state.assocX || "",
+      state.assocMode === "pca" ? "" : state.assocY || "",
+      state.assocShape || "",
+      state.assocMode === "scatter" ? Boolean(state.logX) : false,
+      state.assocMode === "scatter" ? Boolean(state.logY) : false,
+    ]);
+  }
+
+  function getActiveModelIfCurrent() {
+    if (!state.activeModelData) return null;
+    return state.activeModelKey === buildModelCacheKey() ? state.activeModelData : null;
+  }
+
+  function renderInferenceStrip(items) {
+    if (!el.assocInferenceStrip) return;
+    clearNode(el.assocInferenceStrip);
+    if (!items || items.length === 0) {
+      el.assocInferenceStrip.hidden = true;
+      return;
+    }
+    el.assocInferenceStrip.hidden = false;
+    for (const item of items) {
+      if (item.pill) {
+        el.assocInferenceStrip.appendChild(
+          makePill(item.label, item.tone || "blue", Boolean(item.dashed))
+        );
+      } else {
+        const span = document.createElement("span");
+        span.className = "inference-item";
+        const lbl = document.createElement("span");
+        lbl.textContent = `${item.label}: `;
+        const val = document.createElement("strong");
+        val.textContent = item.value;
+        span.appendChild(lbl);
+        span.appendChild(val);
+        el.assocInferenceStrip.appendChild(span);
+      }
+    }
+  }
+
+  function renderPostHocTable(postHoc) {
+    if (!el.assocPosthocWrap || !el.assocPosthocTable) return;
+    clearNode(el.assocPosthocTable);
+    if (!Array.isArray(postHoc) || postHoc.length === 0) {
+      el.assocPosthocWrap.hidden = true;
+      return;
+    }
+    el.assocPosthocWrap.hidden = false;
+    const thead = document.createElement("thead");
+    const hr = document.createElement("tr");
+    for (const h of [
+      "Contrast",
+      "Mean Diff",
+      "Hedges' g",
+      "Welch p",
+      "Mann–Whitney p",
+      "Holm Adj p",
+    ]) {
+      const th = document.createElement("th");
+      th.scope = "col";
+      th.textContent = h;
+      hr.appendChild(th);
+    }
+    thead.appendChild(hr);
+    const tbody = document.createElement("tbody");
+    for (const row of postHoc) {
+      const tr = document.createElement("tr");
+      const th = document.createElement("th");
+      th.scope = "row";
+      th.textContent = `${row.group_a} vs ${row.group_b}`;
+      tr.appendChild(th);
+      const cells = [
+        ["Mean Diff", fmtNum(row.mean_diff)],
+        ["Hedges' g", row.hedges_g === null || row.hedges_g === undefined ? "--" : row.hedges_g.toFixed(3)],
+        ["Welch p", fmtP(row.welch_p)],
+        ["Mann–Whitney p", fmtP(row.mann_whitney_p)],
+        ["Holm Adj p", fmtP(row.p_holm)],
+      ];
+      for (const [label, val] of cells) {
+        const td = document.createElement("td");
+        td.dataset.label = label;
+        td.textContent = val;
+        tr.appendChild(td);
+      }
+      tbody.appendChild(tr);
+    }
+    el.assocPosthocTable.appendChild(thead);
+    el.assocPosthocTable.appendChild(tbody);
+  }
+
+  async function fetchAssocModel() {
+    if (!state.activeTargetId || !state.visibility) return;
+    const mode = state.assocMode;
+    if (mode !== "pca" && (!state.assocX || !state.assocY)) return;
+    const cacheKey = buildModelCacheKey();
+    if (state.activeModelKey === cacheKey && state.activeModelData) {
+      return;
+    }
+
+    if (state.modelAbortCtl) {
+      state.modelAbortCtl.abort();
+    }
+    const ctl = new AbortController();
+    state.modelAbortCtl = ctl;
+    state.modelReqSeq += 1;
+    const seq = state.modelReqSeq;
+
+    const params = new URLSearchParams({ mode });
+    if (mode !== "pca") {
+      params.set("x", state.assocX);
+      params.set("y", state.assocY);
+    }
+    if (state.assocShape && (mode === "scatter" || mode === "temporal" || mode === "pca")) {
+      params.set("group", state.assocShape);
+    }
+    if (mode === "scatter") {
+      if (state.logX) params.set("log_x", "true");
+      if (state.logY) params.set("log_y", "true");
+    }
+
+    try {
+      const data = await apiJson(
+        `/api/targets/${encodeURIComponent(state.activeTargetId)}/model?${params.toString()}`,
+        { signal: ctl.signal }
+      );
+      if (seq !== state.modelReqSeq) return;
+      state.activeModelKey = cacheKey;
+      state.activeModelData = data;
+      if (mode === "scatter") {
+        refreshTrendModelOptions(data);
+      }
+      updateViewSwitchButtons();
+      renderAssociationGraph(true);
+    } catch (err) {
+      if (err && err.isCancelled) return;
+      if (seq !== state.modelReqSeq) return;
+      logWarn(`Model endpoint fallback (${mode}): ${err.message}`, `model-err:${cacheKey}`);
+    }
+  }
+
+  function renderAssociationGraph(skipFetch = false) {
     clearNode(el.assocSvgHost);
     clearNode(el.assocSummaryTable);
+    renderInferenceStrip([]);
+    renderPostHocTable([]);
     if (!state.visibility) return;
 
     const desc = state.visibility.descriptor;
@@ -1638,11 +1961,32 @@
     const attrMap = new Map(allAttributesOf(desc).map((a) => [a.column_name, a]));
     const xAttr = attrMap.get(state.assocX);
     const yAttr = attrMap.get(state.assocY);
-    const sampleNote = state.visibility.rows_sampled
-      ? ` · plotting ${state.visibility.returned_rows} strided of ${desc.row_count} rows`
-      : ` · ${desc.row_count} rows`;
-    el.assocTargetBadge.textContent = `${desc.title}${sampleNote}`;
+    const model = getActiveModelIfCurrent();
+    const scopeNote = model
+      ? ` · full-dataset model (${desc.row_count} rows)`
+      : state.visibility.rows_sampled
+        ? ` · ${state.visibility.returned_rows} preview of ${desc.row_count} rows`
+        : ` · ${desc.row_count} rows`;
+    el.assocTargetBadge.textContent = `${desc.title}${scopeNote}`;
     updateCrossLinkBadge();
+    updateViewSwitchButtons();
+
+    if (!skipFetch && !model) {
+      fetchAssocModel();
+    }
+
+    if (state.assocMode === "pca") {
+      if (model && model.mode === "pca") {
+        renderPcaBiplotSvg(model);
+      } else {
+        const p = document.createElement("p");
+        p.className = "empty-inline";
+        p.textContent = "Computing standardized 2D PCA biplot across numeric measures…";
+        el.assocSvgHost.appendChild(p);
+        el.assocFigcaption.textContent = "";
+      }
+      return;
+    }
 
     if (!xAttr || !yAttr) {
       const p = document.createElement("p");
@@ -1653,14 +1997,1372 @@
     }
 
     if (state.assocMode === "scatter") {
-      renderScatterSvg(rows, xAttr, yAttr, attrMap);
+      if (model && model.mode === "scatter") {
+        if (state.showResiduals) {
+          renderResidualsSvg(model, xAttr, yAttr);
+        } else {
+          renderScatterModelSvg(model, xAttr, yAttr);
+        }
+      } else {
+        renderScatterSvg(rows, xAttr, yAttr, attrMap);
+      }
     } else if (state.assocMode === "temporal") {
-      renderTemporalTrendSvg(rows, xAttr, yAttr, attrMap);
+      if (model && model.mode === "temporal") {
+        renderTemporalModelSvg(model, xAttr, yAttr);
+      } else {
+        renderTemporalTrendSvg(rows, xAttr, yAttr, attrMap);
+      }
     } else if (state.assocMode === "categorical") {
-      renderCategoricalBreakdownSvg(rows, xAttr, yAttr);
+      if (model && model.mode === "categorical") {
+        renderCategoricalModelSvg(model, xAttr, yAttr);
+      } else {
+        renderCategoricalBreakdownSvg(rows, xAttr, yAttr);
+      }
+    } else if (model && model.mode === "grouped") {
+      renderGroupedModelSvg(model, xAttr, yAttr);
     } else {
       renderGroupedStripSvg(rows, xAttr, yAttr);
     }
+  }
+
+  function appendHatchBandPattern(defs, id, strokeColor = "var(--accent-blue)") {
+    const pat = svgEl("pattern", {
+      id,
+      width: 7,
+      height: 7,
+      patternUnits: "userSpaceOnUse",
+    });
+    pat.appendChild(
+      svgEl("path", {
+        d: "M-1,1 l2,-2 M0,7 l7,-7 M6,8 l2,-2",
+        stroke: strokeColor,
+        "stroke-width": "1.1",
+        "stroke-opacity": "0.45",
+      })
+    );
+    defs.appendChild(pat);
+  }
+
+  function resolveSelectedScatterModel(model) {
+    if (!model || !model.models) return null;
+    if (state.trendModel === "none") return null;
+    if (state.trendModel === "auto") {
+      const rec = model.recommended_model || "ols_linear";
+      const m = model.models[rec] || model.models.ols_linear;
+      return m && m.available !== false ? m : null;
+    }
+    const chosen = model.models[state.trendModel];
+    if (chosen && chosen.available !== false) return chosen;
+    return null;
+  }
+
+  function renderScatterModelSvg(model, xAttr, yAttr) {
+    const W = 760;
+    const H = 398;
+    const m = { top: 30, right: 32, bottom: 58, left: 78 };
+    const plotW = W - m.left - m.right;
+    const plotH = H - m.top - m.bottom;
+
+    const pts = model.points || [];
+    if (pts.length === 0) {
+      const p = document.createElement("p");
+      p.className = "empty-inline";
+      p.textContent = `No paired finite observations for ${xAttr.original_name} vs ${yAttr.original_name}.`;
+      el.assocSvgHost.appendChild(p);
+      el.assocFigcaption.textContent = "";
+      return;
+    }
+
+    const useLogX = Boolean(model.log_x);
+    const useLogY = Boolean(model.log_y);
+    const xs = pts.map((p) => p[0]);
+    const ys = pts.map((p) => p[1]);
+    const minX = model.x_min !== null && model.x_min !== undefined ? model.x_min : Math.min(...xs);
+    const maxX = model.x_max !== null && model.x_max !== undefined ? model.x_max : Math.max(...xs);
+    const minY = model.y_min !== null && model.y_min !== undefined ? model.y_min : Math.min(...ys);
+    const maxY = model.y_max !== null && model.y_max !== undefined ? model.y_max : Math.max(...ys);
+
+    const xScale = computeTicks(minX, maxX, 5);
+    const yScale = computeTicks(minY, maxY, 5);
+    const sx = (v) => m.left + ((v - xScale.min) / (xScale.max - xScale.min)) * plotW;
+    const sy = (v) => m.top + plotH - ((v - yScale.min) / (yScale.max - yScale.min)) * plotH;
+
+    const svg = makeChartSvg(
+      W,
+      H,
+      "assoc-model-scatter",
+      `Full-dataset scatter plot of ${formatAttrLabel(yAttr)} versus ${formatAttrLabel(xAttr)} (${model.n_paired} paired observations)`
+    );
+    const clipId = nextSvgId("scatter-clip");
+    const hatchId = nextSvgId("ci-hatch");
+    const defs = svgEl("defs");
+    const clip = svgEl("clipPath", { id: clipId });
+    clip.appendChild(svgEl("rect", { x: m.left, y: m.top, width: plotW, height: plotH }));
+    defs.appendChild(clip);
+    appendHatchBandPattern(defs, hatchId, "var(--accent-blue)");
+    svg.appendChild(defs);
+
+    // Optional 2D Density Grid behind points (when dense N >= 800).
+    const plotLayer = svgEl("g", { "clip-path": `url(#${clipId})` });
+    if (state.showDensityGrid && model.density_grid) {
+      const dg = model.density_grid;
+      const maxC = Math.max(1, dg.max_count);
+      for (const [ix, iy, cnt] of dg.cells || []) {
+        const x0 = sx(dg.x_edges[ix]);
+        const x1 = sx(dg.x_edges[ix + 1]);
+        const y0 = sy(dg.y_edges[iy + 1]);
+        const y1 = sy(dg.y_edges[iy]);
+        const opacity = (0.08 + 0.45 * (cnt / maxC)).toFixed(2);
+        plotLayer.appendChild(
+          svgEl("rect", {
+            x: Math.min(x0, x1),
+            y: Math.min(y0, y1),
+            width: Math.max(1, Math.abs(x1 - x0)),
+            height: Math.max(1, Math.abs(y1 - y0)),
+            fill: "var(--ink)",
+            "fill-opacity": opacity,
+            stroke: "var(--surface)",
+            "stroke-width": "0.5",
+          })
+        );
+      }
+    }
+
+    // Axes.
+    sLine(svg, m.left, m.top, m.left, m.top + plotH, { sw: 1.75 });
+    sLine(svg, m.left, m.top + plotH, m.left + plotW, m.top + plotH, { sw: 1.75 });
+    for (const tv of xScale.ticks) {
+      const px = sx(tv);
+      sLine(svg, px, m.top + plotH, px, m.top + plotH + 6, { sw: 1.5 });
+      sText(svg, px, m.top + plotH + 22, useLogX ? fmtNum(10 ** tv) : fmtNum(tv), {
+        anchor: "middle",
+        size: 11,
+      });
+    }
+    for (const tv of yScale.ticks) {
+      const py = sy(tv);
+      sLine(svg, m.left - 6, py, m.left, py, { sw: 1.5 });
+      sText(svg, m.left - 11, py + 4, useLogY ? fmtNum(10 ** tv) : fmtNum(tv), {
+        anchor: "end",
+        size: 11,
+      });
+    }
+
+    const xAxisTitle = useLogX ? `log10(${formatAttrLabel(xAttr)})` : formatAttrLabel(xAttr);
+    const yAxisTitle = useLogY ? `log10(${formatAttrLabel(yAttr)})` : formatAttrLabel(yAttr);
+    sText(svg, m.left + plotW / 2, H - 12, xAxisTitle, { anchor: "middle", size: 12, bold: true });
+    const yTitleEl = sText(svg, 18, m.top + plotH / 2, yAxisTitle, {
+      anchor: "middle",
+      size: 12,
+      bold: true,
+    });
+    yTitleEl.setAttribute("transform", `rotate(-90 18 ${m.top + plotH / 2})`);
+
+    // Plot points (stratified across cohorts/sources).
+    const strataLabels = model.strata_labels || [];
+    const hasStrata = strataLabels.length > 0;
+    const markerRadius = pts.length > 250 ? 3.1 : 4.2;
+    for (const p of pts) {
+      const [tx, ty, sIdx, srcRow, rawX, rawY] = p;
+      const validStratum = hasStrata && sIdx >= 0;
+      const kind = validStratum ? seriesKind(sIdx) : "circle-solid";
+      const color = validStratum ? seriesColor(sIdx) : "var(--ink)";
+      const sLabel = validStratum && strataLabels[sIdx] ? ` (${strataLabels[sIdx]})` : "";
+      const info = `Row ${srcRow}: ${xAttr.original_name}=${fmtNum(rawX)}, ${yAttr.original_name}=${fmtNum(rawY)}${sLabel}`;
+      appendShapeMarker(plotLayer, kind, sx(tx), sy(ty), markerRadius, info, null, color);
+    }
+
+    // Selected trend model curve + hatched 95% CI / IQR band + 4PL EC50 marker.
+    const selected = resolveSelectedScatterModel(model);
+    if (state.showOverlay && selected && selected.curve && Array.isArray(selected.curve.x)) {
+      const cx = selected.curve.x;
+      const cy = selected.curve.y_hat || [];
+      const bandLo = selected.curve.ci95_low || selected.curve.q25_low || null;
+      const bandHi = selected.curve.ci95_high || selected.curve.q75_high || null;
+
+      if (bandLo && bandHi && bandLo.length === cx.length && bandHi.length === cx.length) {
+        const topPts = [];
+        const botPts = [];
+        for (let i = 0; i < cx.length; i += 1) {
+          if (cx[i] === null || bandHi[i] === null || bandLo[i] === null) continue;
+          topPts.push(`${sx(cx[i]).toFixed(1)},${sy(bandHi[i]).toFixed(1)}`);
+          botPts.push(`${sx(cx[i]).toFixed(1)},${sy(bandLo[i]).toFixed(1)}`);
+        }
+        if (topPts.length >= 2) {
+          const polyD = `M ${topPts[0]} L ${topPts.slice(1).join(" L ")} L ${botPts.reverse().join(" L ")} Z`;
+          plotLayer.appendChild(
+            svgEl("path", {
+              d: polyD,
+              fill: `url(#${hatchId})`,
+              stroke: "none",
+            })
+          );
+          plotLayer.appendChild(
+            svgEl("polyline", {
+              points: topPts.join(" "),
+              fill: "none",
+              stroke: "var(--accent-blue)",
+              "stroke-width": "1.2",
+              "stroke-dasharray": "4 3",
+            })
+          );
+          plotLayer.appendChild(
+            svgEl("polyline", {
+              points: botPts.reverse().join(" "),
+              fill: "none",
+              stroke: "var(--accent-blue)",
+              "stroke-width": "1.2",
+              "stroke-dasharray": "4 3",
+            })
+          );
+        }
+      }
+
+      const linePts = [];
+      for (let i = 0; i < cx.length; i += 1) {
+        if (cx[i] === null || cy[i] === null) continue;
+        linePts.push(`${sx(cx[i]).toFixed(1)},${sy(cy[i]).toFixed(1)}`);
+      }
+      if (linePts.length >= 2) {
+        plotLayer.appendChild(
+          svgEl("polyline", {
+            points: linePts.join(" "),
+            fill: "none",
+            stroke: "var(--accent-blue)",
+            "stroke-width": "2.6",
+          })
+        );
+      }
+
+      // 4PL EC50 visual target marker.
+      if (selected.name === "four_param_logistic" && selected.converged && selected.ec50 !== null) {
+        const ecX = useLogX ? Math.log10(selected.ec50) : selected.ec50;
+        const midY = 0.5 * (numOr(selected.bottom) + numOr(selected.top));
+        const px = sx(ecX);
+        const py = sy(midY);
+        sLine(plotLayer, px, m.top, px, m.top + plotH, {
+          stroke: "var(--accent-red)",
+          sw: 1.5,
+          dash: "4 3",
+        });
+        sLine(plotLayer, m.left, py, m.left + plotW, py, {
+          stroke: "var(--accent-red)",
+          sw: 1.5,
+          dash: "4 3",
+        });
+        sMarker(plotLayer, "diamond-hollow", px, py, 6, "var(--accent-red)");
+        sPill(svg, Math.min(m.left + plotW - 4, Math.max(m.left + 90, px + 8)), Math.max(m.top + 16, py - 8), `[EC50=${fmtNum(selected.ec50)}]`, "var(--accent-red)", { size: 10 });
+      }
+    }
+
+    svg.appendChild(plotLayer);
+
+    if (hasStrata) {
+      drawColoredLegend(
+        svg,
+        strataLabels.slice(0, SERIES_COUNT).map((lbl, idx) => ({
+          kind: seriesKind(idx),
+          color: seriesColor(idx),
+          label: truncateLabel(lbl, 14),
+        })),
+        m.left + plotW,
+        16
+      );
+    }
+
+    el.assocSvgHost.appendChild(svg);
+
+    // Inference strip badges.
+    const badges = [];
+    const ols = model.models && model.models.ols_linear;
+    if (selected) {
+      badges.push({ label: "Model", value: selected.label });
+      if (selected.r_squared !== null && selected.r_squared !== undefined) {
+        badges.push({ label: "R²", value: selected.r_squared.toFixed(4) });
+      }
+      if (selected.adj_r_squared !== null && selected.adj_r_squared !== undefined) {
+        badges.push({ label: "Adj R²", value: selected.adj_r_squared.toFixed(4) });
+      }
+      if (selected.p_value !== null && selected.p_value !== undefined) {
+        badges.push({ label: "p", value: fmtP(selected.p_value) });
+      }
+      if (selected.aic !== null && selected.aic !== undefined) {
+        badges.push({ label: "AIC", value: selected.aic.toFixed(1) });
+      }
+      if (selected.ec50 !== null && selected.ec50 !== undefined) {
+        badges.push({ pill: true, label: `[EC50 = ${fmtNum(selected.ec50)}]`, tone: "red" });
+      }
+    } else if (ols) {
+      badges.push({ label: "OLS r", value: ols.r !== undefined && ols.r !== null ? ols.r.toFixed(4) : "--" });
+    }
+    if (model.spearman_rho !== null && model.spearman_rho !== undefined) {
+      badges.push({ label: "Spearman ρ", value: model.spearman_rho.toFixed(3) });
+    }
+    if (model.source_adjusted && model.source_adjusted.partial_r !== null) {
+      badges.push({
+        label: "Source-Adj partial r",
+        value: model.source_adjusted.partial_r.toFixed(3),
+      });
+    }
+    if (model.nonlinearity_detected) {
+      badges.push({ pill: true, label: "◆ [NON-LINEAR ΔAIC]", tone: "blue" });
+    }
+    const resDiag =
+      (model.residual_diagnostics && selected && model.residual_diagnostics[selected.name]) ||
+      (model.residual_diagnostics && model.residual_diagnostics.ols_linear) ||
+      null;
+    if (resDiag && resDiag.heteroscedastic_warning) {
+      badges.push({
+        pill: true,
+        label: `▲ [HETEROSCEDASTIC BP p=${fmtP(resDiag.breusch_pagan_p)}]`,
+        tone: "yellow",
+        dashed: true,
+      });
+    }
+    if (model.pseudoreplication_warning) {
+      badges.push({ pill: true, label: "▲ [PSEUDOREPLICATION 1:N]", tone: "red" });
+    }
+    if (model.censored_warning) {
+      badges.push({
+        pill: true,
+        label: `◇ [<LOD ${model.n_censored_excluded} CENSORED]`,
+        tone: "yellow",
+        dashed: true,
+      });
+    }
+    renderInferenceStrip(badges);
+
+    const sampleTxt = model.points_sampled
+      ? ` (plotting ${pts.length} stratified of ${model.n_paired} pairs; models fit on 100% of data)`
+      : "";
+    const eqTxt = selected && selected.equation ? ` · ${selected.equation}` : "";
+    const nonPosTxt =
+      model.n_excluded_nonpositive > 0 ? ` · ${model.n_excluded_nonpositive} <=0 excluded for log` : "";
+    el.assocFigcaption.textContent = `n=${model.n_paired} paired (${model.n_excluded_null} NULL excluded${nonPosTxt})${sampleTxt}${eqTxt}`;
+
+    // Multi-model comparison summary table ranked by AIC.
+    const modelRows = Object.values(model.models || {}).sort((a, b) => {
+      const aa = a.aic !== null && a.aic !== undefined ? a.aic : Infinity;
+      const ba = b.aic !== null && b.aic !== undefined ? b.aic : Infinity;
+      return aa - ba;
+    });
+    if (modelRows.length > 0) {
+      const thead = document.createElement("thead");
+      const hr = document.createElement("tr");
+      for (const h of ["Model", "Status", "R²", "Adj R²", "RMSE", "AIC", "Equation / Notes"]) {
+        const th = document.createElement("th");
+        th.scope = "col";
+        th.textContent = h;
+        hr.appendChild(th);
+      }
+      thead.appendChild(hr);
+      const tbody = document.createElement("tbody");
+      for (const row of modelRows) {
+        const tr = document.createElement("tr");
+        const th = document.createElement("th");
+        th.scope = "row";
+        const recMark = row.name === model.recommended_model ? " ★" : "";
+        th.textContent = `${row.label || row.name}${recMark}`;
+        tr.appendChild(th);
+        const cells = [
+          ["Status", row.available === false ? "Withheld" : "Fit"],
+          ["R²", row.r_squared !== null && row.r_squared !== undefined ? row.r_squared.toFixed(4) : "--"],
+          ["Adj R²", row.adj_r_squared !== null && row.adj_r_squared !== undefined ? row.adj_r_squared.toFixed(4) : "--"],
+          ["RMSE", row.rmse !== null && row.rmse !== undefined ? fmtNum(row.rmse) : "--"],
+          ["AIC", row.aic !== null && row.aic !== undefined ? row.aic.toFixed(2) : "--"],
+          ["Equation / Notes", row.equation || row.reason || "--"],
+        ];
+        for (const [label, val] of cells) {
+          const td = document.createElement("td");
+          td.dataset.label = label;
+          td.textContent = val;
+          tr.appendChild(td);
+        }
+        tbody.appendChild(tr);
+      }
+      el.assocSummaryTable.appendChild(thead);
+      el.assocSummaryTable.appendChild(tbody);
+    }
+  }
+
+  function renderResidualsSvg(model, xAttr, yAttr) {
+    const selected = resolveSelectedScatterModel(model);
+    const diag =
+      (model.residual_diagnostics && selected && model.residual_diagnostics[selected.name]) ||
+      (model.residual_diagnostics && model.residual_diagnostics.ols_linear) ||
+      null;
+    const pts = (diag && diag.points) || [];
+    if (pts.length === 0) {
+      const p = document.createElement("p");
+      p.className = "empty-inline";
+      p.textContent = "Residual diagnostics are unavailable for this attribute pair.";
+      el.assocSvgHost.appendChild(p);
+      el.assocFigcaption.textContent = "";
+      return;
+    }
+
+    const W = 760;
+    const H = 390;
+    const m = { top: 28, right: 32, bottom: 58, left: 78 };
+    const plotW = W - m.left - m.right;
+    const plotH = H - m.top - m.bottom;
+
+    const fits = pts.map((p) => p[0]);
+    const resids = pts.map((p) => p[1]);
+    const sd = numOr(diag.residual_sd, 0);
+    const maxAbsR = Math.max(Math.abs(Math.min(...resids)), Math.abs(Math.max(...resids)), 2.2 * sd, 1e-6);
+
+    const xScale = computeTicks(Math.min(...fits), Math.max(...fits), 5);
+    const yScale = computeTicks(-maxAbsR, maxAbsR, 5);
+    const sx = (v) => m.left + ((v - xScale.min) / (xScale.max - xScale.min)) * plotW;
+    const sy = (v) => m.top + plotH - ((v - yScale.min) / (yScale.max - yScale.min)) * plotH;
+
+    const svg = makeChartSvg(
+      W,
+      H,
+      "assoc-residuals",
+      `Residuals versus fitted values for ${formatAttrLabel(yAttr)} on ${formatAttrLabel(xAttr)}`
+    );
+
+    sLine(svg, m.left, m.top, m.left, m.top + plotH, { sw: 1.75 });
+    sLine(svg, m.left, m.top + plotH, m.left + plotW, m.top + plotH, { sw: 1.75 });
+    for (const tv of xScale.ticks) {
+      sLine(svg, sx(tv), m.top + plotH, sx(tv), m.top + plotH + 6, { sw: 1.5 });
+      sText(svg, sx(tv), m.top + plotH + 22, fmtNum(tv), { anchor: "middle", size: 11 });
+    }
+    for (const tv of yScale.ticks) {
+      sLine(svg, m.left - 6, sy(tv), m.left, sy(tv), { sw: 1.5 });
+      sText(svg, m.left - 11, sy(tv) + 4, fmtNum(tv), { anchor: "end", size: 11 });
+    }
+    sText(svg, m.left + plotW / 2, H - 12, `Fitted ${formatAttrLabel(yAttr)}`, {
+      anchor: "middle",
+      size: 12,
+      bold: true,
+    });
+    const yLbl = sText(svg, 18, m.top + plotH / 2, "Residual (y − ŷ)", {
+      anchor: "middle",
+      size: 12,
+      bold: true,
+    });
+    yLbl.setAttribute("transform", `rotate(-90 18 ${m.top + plotH / 2})`);
+
+    // Zero baseline & ±2 SD dashed guide rails.
+    sLine(svg, m.left, sy(0), m.left + plotW, sy(0), { stroke: "var(--accent-blue)", sw: 2 });
+    if (sd > 0) {
+      for (const mult of [2, -2]) {
+        const yRail = sy(mult * sd);
+        if (yRail >= m.top && yRail <= m.top + plotH) {
+          sLine(svg, m.left, yRail, m.left + plotW, yRail, {
+            stroke: "var(--ink-muted)",
+            sw: 1.25,
+            dash: "5 4",
+          });
+          sText(svg, m.left + plotW - 4, yRail - 4, `${mult > 0 ? "+" : "−"}2 SD`, {
+            anchor: "end",
+            size: 10,
+            fill: "var(--ink-muted)",
+          });
+        }
+      }
+    }
+
+    for (const [yhat, resid, stdR] of pts) {
+      const isOutlier = Math.abs(stdR) > 3.0;
+      const kind = isOutlier ? "triangle-hollow" : "circle-solid";
+      const color = isOutlier ? "var(--accent-red)" : "var(--ink)";
+      appendShapeMarker(
+        svg,
+        kind,
+        sx(yhat),
+        sy(resid),
+        isOutlier ? 4.8 : 3.4,
+        `Fitted=${fmtNum(yhat)}, Residual=${fmtNum(resid)} (z=${stdR.toFixed(2)})`,
+        null,
+        color
+      );
+    }
+    el.assocSvgHost.appendChild(svg);
+
+    const badges = [
+      { label: "Residual SD", value: fmtNum(diag.residual_sd) },
+      { label: "Breusch–Pagan p", value: fmtP(diag.breusch_pagan_p) },
+      { label: "|z| > 3 Outliers", value: String(diag.outlier_count) },
+    ];
+    if (diag.heteroscedastic_warning) {
+      badges.push({ pill: true, label: "▲ [HETEROSCEDASTIC]", tone: "yellow", dashed: true });
+    }
+    renderInferenceStrip(badges);
+    el.assocFigcaption.textContent = `Residuals vs. Fitted (${pts.length} plotted points). Solid blue spine = 0; dashed rails = ±2 SD; red triangles = |std residual| > 3.`;
+    renderKeyValueSummaryTable(el.assocSummaryTable, [
+      ["Residual SD", fmtNum(diag.residual_sd)],
+      ["Breusch–Pagan p", fmtP(diag.breusch_pagan_p)],
+      ["Heteroscedasticity Flag (p < 0.01)", diag.heteroscedastic_warning ? "YES" : "No"],
+      ["Extreme Outliers (|z| > 3)", String(diag.outlier_count)],
+    ]);
+  }
+
+  function renderGroupedModelSvg(model, groupAttr, measureAttr) {
+    const groups = model.groups || [];
+    if (groups.length === 0) {
+      const p = document.createElement("p");
+      p.className = "empty-inline";
+      p.textContent = `No valid numeric values for ${measureAttr.original_name} grouped by ${groupAttr.original_name}.`;
+      el.assocSvgHost.appendChild(p);
+      el.assocFigcaption.textContent = "";
+      return;
+    }
+
+    const W = 760;
+    const H = 398;
+    const m = { top: 28, right: 32, bottom: 68, left: 78 };
+    const plotW = W - m.left - m.right;
+    const plotH = H - m.top - m.bottom;
+
+    const minY = Math.min(...groups.map((r) => numOr(r.min)));
+    const maxY = Math.max(...groups.map((r) => numOr(r.max)));
+    const yScale = computeTicks(minY, maxY, 5);
+    const sy = (v) => m.top + plotH - ((v - yScale.min) / (yScale.max - yScale.min)) * plotH;
+    const laneW = plotW / groups.length;
+
+    const svg = makeChartSvg(
+      W,
+      H,
+      "assoc-grouped-model",
+      `Grouped distribution of ${formatAttrLabel(measureAttr)} across ${groupAttr.original_name} (${model.n_valid} observations)`
+    );
+
+    sLine(svg, m.left, m.top, m.left, m.top + plotH, { sw: 1.75 });
+    sLine(svg, m.left, m.top + plotH, m.left + plotW, m.top + plotH, { sw: 1.75 });
+    for (const tv of yScale.ticks) {
+      const py = sy(tv);
+      sLine(svg, m.left - 6, py, m.left, py, { sw: 1.5 });
+      sText(svg, m.left - 11, py + 4, fmtNum(tv), { anchor: "end", size: 11 });
+    }
+    const yAxisLbl = sText(svg, 18, m.top + plotH / 2, formatAttrLabel(measureAttr), {
+      anchor: "middle",
+      size: 12,
+      bold: true,
+    });
+    yAxisLbl.setAttribute("transform", `rotate(-90 18 ${m.top + plotH / 2})`);
+    sText(svg, m.left + plotW / 2, H - 10, groupAttr.original_name, {
+      anchor: "middle",
+      size: 12,
+      bold: true,
+    });
+
+    if (model.groups_truncated) {
+      sText(
+        svg,
+        m.left + plotW,
+        16,
+        `Showing top ${groups.length} of ${model.total_groups} groups`,
+        { anchor: "end", size: 11, bold: true }
+      );
+    }
+
+    const jitterWidth = Math.min(22, laneW * 0.24);
+    const pointShift = state.showOverlay ? -Math.min(13, laneW * 0.14) : 0;
+    const overlayShift = Math.min(14, laneW * 0.16);
+    const maxLabelLen = groups.length >= 8 ? 9 : 14;
+    const stripMap = model.strip_points || {};
+    const errMode = state.errorMode || "ci95";
+
+    groups.forEach((grp, gIdx) => {
+      const gName = grp.group;
+      const laneCenter = m.left + laneW * (gIdx + 0.5);
+      const color = seriesColor(gIdx);
+
+      sLine(svg, laneCenter, m.top + plotH, laneCenter, m.top + plotH + 6, { sw: 1.5 });
+      const shortName = truncateLabel(gName, maxLabelLen);
+      sText(svg, laneCenter, m.top + plotH + 22, shortName, {
+        anchor: "middle",
+        size: 10.5,
+        bold: true,
+      });
+      sText(svg, laneCenter, m.top + plotH + 36, `n=${grp.n}`, {
+        anchor: "middle",
+        size: 10,
+        fill: "var(--ink-muted)",
+      });
+      sMarker(
+        svg,
+        seriesKind(gIdx),
+        laneCenter - (shortName.length * 10.5 * 0.62) / 2 - 9,
+        m.top + plotH + 18,
+        4.2,
+        color
+      );
+
+      // Jittered observation markers.
+      const pts = stripMap[gName] || [];
+      pts.forEach((pair, pIdx) => {
+        const [val, srcRow] = pair;
+        const frac = pts.length === 1 ? 0 : (((pIdx * 0.6180339887) % 1) - 0.5) * 2;
+        const px = laneCenter + pointShift + frac * (jitterWidth / 2);
+        appendShapeMarker(
+          svg,
+          seriesKind(gIdx),
+          px,
+          sy(val),
+          3.3,
+          `${groupAttr.original_name}=${gName} · Row ${srcRow}: ${formatAttrLabel(measureAttr)}=${fmtNum(val)}`,
+          null,
+          color
+        );
+      });
+
+      if (!state.showOverlay) return;
+      const sxPos = laneCenter + overlayShift;
+
+      if (errMode === "violin_box") {
+        // Mirrored KDE violin profile (omitted cleanly when violin_profile === null).
+        if (grp.violin_profile && Array.isArray(grp.violin_profile.values)) {
+          const vVals = grp.violin_profile.values;
+          const vDens = grp.violin_profile.density;
+          const halfMax = Math.min(18, laneW * 0.2);
+          const rightSide = [];
+          const leftSide = [];
+          for (let k = 0; k < vVals.length; k += 1) {
+            const py = sy(vVals[k]);
+            const dx = vDens[k] * halfMax;
+            rightSide.push(`${(sxPos + dx).toFixed(1)},${py.toFixed(1)}`);
+            leftSide.push(`${(sxPos - dx).toFixed(1)},${py.toFixed(1)}`);
+          }
+          if (rightSide.length >= 2) {
+            const dPath = `M ${rightSide[0]} L ${rightSide.slice(1).join(" L ")} L ${leftSide.reverse().join(" L ")} Z`;
+            svg.appendChild(
+              svgEl("path", {
+                d: dPath,
+                fill: "var(--surface-alt)",
+                "fill-opacity": "0.7",
+                stroke: color,
+                "stroke-width": "1.5",
+              })
+            );
+          }
+        }
+        // Whiskers + IQR box + Median tick.
+        sLine(svg, sxPos, sy(grp.min), sxPos, sy(grp.max), { stroke: "var(--ink)", sw: 1.5 });
+        const yQ75 = sy(grp.q75);
+        const yQ25 = sy(grp.q25);
+        sRect(svg, sxPos - 6, Math.min(yQ75, yQ25), 12, Math.max(2, Math.abs(yQ25 - yQ75)), {
+          fill: "var(--surface)",
+          stroke: "var(--ink)",
+          sw: 1.75,
+        });
+        sLine(svg, sxPos - 7, sy(grp.median), sxPos + 7, sy(grp.median), {
+          stroke: "var(--accent-blue)",
+          sw: 3,
+        });
+      } else {
+        let lo = grp.mean;
+        let hi = grp.mean;
+        if (errMode === "sd") {
+          lo = grp.mean - numOr(grp.sd);
+          hi = grp.mean + numOr(grp.sd);
+        } else if (errMode === "sem") {
+          lo = grp.mean - numOr(grp.sem);
+          hi = grp.mean + numOr(grp.sem);
+        } else {
+          lo = grp.ci95_low !== null && grp.ci95_low !== undefined ? grp.ci95_low : grp.mean;
+          hi = grp.ci95_high !== null && grp.ci95_high !== undefined ? grp.ci95_high : grp.mean;
+        }
+        const yHi = sy(Math.min(yScale.max, hi));
+        const yLo = sy(Math.max(yScale.min, lo));
+        if (hi > lo) {
+          sLine(svg, sxPos, yHi, sxPos, yLo, { stroke: "var(--accent-blue)", sw: 2 });
+          sLine(svg, sxPos - 5, yHi, sxPos + 5, yHi, { stroke: "var(--accent-blue)", sw: 2 });
+          sLine(svg, sxPos - 5, yLo, sxPos + 5, yLo, { stroke: "var(--accent-blue)", sw: 2 });
+        }
+        sLine(svg, sxPos - 9, sy(grp.mean), sxPos + 9, sy(grp.mean), {
+          stroke: "var(--accent-blue)",
+          sw: 3.2,
+        });
+      }
+    });
+
+    el.assocSvgHost.appendChild(svg);
+
+    // Inference strip from hypothesis tests & assumptions.
+    const tests = model.tests || {};
+    const assum = model.assumptions || {};
+    const badges = [];
+    if (tests.welch_t) {
+      badges.push({
+        label: "Welch t",
+        value: `t=${tests.welch_t.t_stat}, p=${fmtP(tests.welch_t.p_value)}, g=${tests.welch_t.hedges_g ?? "--"}`,
+      });
+    }
+    if (tests.mann_whitney_u) {
+      badges.push({
+        label: "Mann–Whitney",
+        value: `U=${tests.mann_whitney_u.u_stat}, p=${fmtP(tests.mann_whitney_u.p_value)}`,
+      });
+    }
+    if (tests.anova_one_way) {
+      const a = tests.anova_one_way;
+      badges.push({
+        label: "ANOVA",
+        value: `F(${a.df_between},${a.df_within})=${a.f_stat}, p=${fmtP(a.p_value)}, ω²=${a.omega_squared}`,
+      });
+    }
+    if (tests.welch_anova) {
+      const wa = tests.welch_anova;
+      badges.push({
+        label: "Welch ANOVA",
+        value: `F=${wa.f_stat}, p=${fmtP(wa.p_value)}`,
+      });
+    }
+    if (tests.kruskal_wallis) {
+      const kw = tests.kruskal_wallis;
+      badges.push({
+        label: "Kruskal–Wallis",
+        value: `H=${kw.h_stat}, p=${fmtP(kw.p_value)}, ε²=${kw.epsilon_squared}`,
+      });
+    }
+    if (assum.heteroscedastic_flag) {
+      badges.push({
+        pill: true,
+        label: `▲ [UNEQUAL VAR ${assum.variance_ratio}×]`,
+        tone: "yellow",
+        dashed: true,
+      });
+    }
+    if (assum.small_sample_flag) {
+      badges.push({
+        pill: true,
+        label: `◇ [SMALL n=${assum.min_group_n}]`,
+        tone: "yellow",
+        dashed: true,
+      });
+    }
+    if (model.pseudoreplication_warning) {
+      badges.push({ pill: true, label: "▲ [PSEUDOREPLICATION 1:N]", tone: "red" });
+    }
+    if (model.censored_warning) {
+      badges.push({
+        pill: true,
+        label: `◇ [<LOD ${model.n_censored_excluded} CENSORED]`,
+        tone: "yellow",
+        dashed: true,
+      });
+    }
+    renderInferenceStrip(badges);
+
+    const errDesc =
+      ERROR_MODE_OPTIONS.find((o) => o.value === errMode)?.label || "Mean ± 95% CI";
+    el.assocFigcaption.textContent = `${model.n_valid} valid observations (${model.n_excluded_null} NULL excluded) · ${groups.length} groups · Overlay: ${errDesc}. ${assum.design_note || ""}`;
+
+    // Summary table.
+    const thead = document.createElement("thead");
+    const hr = document.createElement("tr");
+    for (const h of ["Group", "n", "Mean", "Sample SD", "SEM", "95% CI", "Median", "IQR", "Min–Max"]) {
+      const th = document.createElement("th");
+      th.scope = "col";
+      th.textContent = h;
+      hr.appendChild(th);
+    }
+    thead.appendChild(hr);
+    const tbody = document.createElement("tbody");
+    for (const r of groups) {
+      const tr = document.createElement("tr");
+      const th = document.createElement("th");
+      th.scope = "row";
+      th.textContent = r.group;
+      tr.appendChild(th);
+      const cells = [
+        ["n", String(r.n)],
+        ["Mean", fmtNum(r.mean)],
+        ["Sample SD", fmtNum(r.sd)],
+        ["SEM", fmtNum(r.sem)],
+        ["95% CI", `[${fmtNum(r.ci95_low)}, ${fmtNum(r.ci95_high)}]`],
+        ["Median", fmtNum(r.median)],
+        ["IQR", `[${fmtNum(r.q25)}, ${fmtNum(r.q75)}]`],
+        ["Min–Max", `${fmtNum(r.min)} .. ${fmtNum(r.max)}`],
+      ];
+      for (const [label, val] of cells) {
+        const td = document.createElement("td");
+        td.dataset.label = label;
+        td.textContent = val;
+        tr.appendChild(td);
+      }
+      tbody.appendChild(tr);
+    }
+    el.assocSummaryTable.appendChild(thead);
+    el.assocSummaryTable.appendChild(tbody);
+    renderPostHocTable(model.post_hoc || []);
+  }
+
+  function renderTemporalModelSvg(model, timeAttr, measureAttr) {
+    const seriesList = model.series || [];
+    const derivMode = Boolean(state.showDerivative);
+
+    const allX = [];
+    const allY = [];
+    for (const s of seriesList) {
+      for (const p of s.points || []) {
+        if (derivMode) {
+          if (p.rate_of_change !== null && p.rate_of_change !== undefined) {
+            allX.push(p.x);
+            allY.push(p.rate_of_change);
+          }
+        } else {
+          allX.push(p.x);
+          allY.push(p.mean);
+          if (state.showOverlay && p.ci95_low !== null && p.ci95_high !== null) {
+            allY.push(p.ci95_low, p.ci95_high);
+          }
+        }
+      }
+    }
+
+    if (seriesList.length === 0 || allX.length < 2) {
+      const p = document.createElement("p");
+      p.className = "empty-inline";
+      p.textContent = `Need at least 2 ordered timepoints for ${timeAttr.original_name} vs ${measureAttr.original_name}.`;
+      el.assocSvgHost.appendChild(p);
+      el.assocFigcaption.textContent = "";
+      return;
+    }
+
+    const W = 760;
+    const H = 396;
+    const m = { top: 28, right: 32, bottom: 64, left: 78 };
+    const plotW = W - m.left - m.right;
+    const plotH = H - m.top - m.bottom;
+
+    const minX = Math.min(...allX);
+    const maxX = Math.max(...allX);
+    if (derivMode) allY.push(0);
+    const yScale = computeTicks(Math.min(...allY), Math.max(...allY), 5);
+    const sx = (v) =>
+      maxX === minX ? m.left + plotW / 2 : m.left + ((v - minX) / (maxX - minX)) * plotW;
+    const sy = (v) => m.top + plotH - ((v - yScale.min) / (yScale.max - yScale.min)) * plotH;
+
+    const svg = makeChartSvg(
+      W,
+      H,
+      "assoc-temporal-model",
+      `${derivMode ? "Rate of change" : "Temporal trend"} of ${formatAttrLabel(measureAttr)} over ${timeAttr.original_name}`
+    );
+    const defs = svgEl("defs");
+    const hatchId = nextSvgId("temp-ci-hatch");
+    appendHatchBandPattern(defs, hatchId, "var(--accent-blue)");
+    svg.appendChild(defs);
+
+    sLine(svg, m.left, m.top, m.left, m.top + plotH, { sw: 1.75 });
+    sLine(svg, m.left, m.top + plotH, m.left + plotW, m.top + plotH, { sw: 1.75 });
+
+    const uniqueXMap = new Map();
+    for (const s of seriesList) {
+      for (const p of s.points || []) {
+        if (!uniqueXMap.has(p.x)) uniqueXMap.set(p.x, p.x_label);
+      }
+    }
+    const orderedTicks = Array.from(uniqueXMap.entries()).sort((a, b) => a[0] - b[0]);
+    const maxXTicks = 6;
+    const tickStride =
+      orderedTicks.length > maxXTicks ? (orderedTicks.length - 1) / (maxXTicks - 1) : 1;
+    const picked = new Set();
+    for (let k = 0; k < Math.min(orderedTicks.length, maxXTicks); k += 1) {
+      picked.add(Math.round(k * tickStride));
+    }
+    for (const idx of picked) {
+      const [xv, xl] = orderedTicks[idx];
+      const px = sx(xv);
+      sLine(svg, px, m.top + plotH, px, m.top + plotH + 6, { sw: 1.5 });
+      sText(svg, px, m.top + plotH + 22, truncateLabel(xl, 10), { anchor: "middle", size: 10.5 });
+    }
+    for (const tv of yScale.ticks) {
+      const py = sy(tv);
+      sLine(svg, m.left - 6, py, m.left, py, { sw: 1.5 });
+      sText(svg, m.left - 11, py + 4, fmtNum(tv), { anchor: "end", size: 11 });
+    }
+    sText(svg, m.left + plotW / 2, H - 12, timeAttr.original_name, {
+      anchor: "middle",
+      size: 12,
+      bold: true,
+    });
+    const yAxisTitle = derivMode
+      ? `Δ(${formatAttrLabel(measureAttr)}) / Δt`
+      : formatAttrLabel(measureAttr);
+    const yTitleEl = sText(svg, 18, m.top + plotH / 2, yAxisTitle, {
+      anchor: "middle",
+      size: 12,
+      bold: true,
+    });
+    yTitleEl.setAttribute("transform", `rotate(-90 18 ${m.top + plotH / 2})`);
+
+    if (derivMode) {
+      sLine(svg, m.left, sy(0), m.left + plotW, sy(0), {
+        stroke: "var(--ink-muted)",
+        sw: 1.5,
+        dash: "5 4",
+      });
+    }
+
+    seriesList.forEach((s, sIdx) => {
+      const color = seriesColor(sIdx);
+      const kind = seriesKind(sIdx);
+      const dash = LINE_DASHES[sIdx % LINE_DASHES.length];
+
+      if (!derivMode && state.showOverlay) {
+        const topPts = [];
+        const botPts = [];
+        for (const p of s.points || []) {
+          if (p.ci95_high !== null && p.ci95_low !== null) {
+            topPts.push(`${sx(p.x).toFixed(1)},${sy(p.ci95_high).toFixed(1)}`);
+            botPts.push(`${sx(p.x).toFixed(1)},${sy(p.ci95_low).toFixed(1)}`);
+          }
+        }
+        if (topPts.length >= 2) {
+          svg.appendChild(
+            svgEl("path", {
+              d: `M ${topPts[0]} L ${topPts.slice(1).join(" L ")} L ${botPts.reverse().join(" L ")} Z`,
+              fill: `url(#${hatchId})`,
+              stroke: "none",
+            })
+          );
+          svg.appendChild(
+            svgEl("polyline", {
+              points: topPts.join(" "),
+              fill: "none",
+              stroke: color,
+              "stroke-width": "1",
+              "stroke-dasharray": "3 3",
+            })
+          );
+          svg.appendChild(
+            svgEl("polyline", {
+              points: botPts.reverse().join(" "),
+              fill: "none",
+              stroke: color,
+              "stroke-width": "1",
+              "stroke-dasharray": "3 3",
+            })
+          );
+        }
+      }
+
+      const activePts = (s.points || []).filter((p) =>
+        derivMode ? p.rate_of_change !== null && p.rate_of_change !== undefined : true
+      );
+      if (activePts.length >= 2) {
+        svg.appendChild(
+          svgEl("polyline", {
+            points: activePts
+              .map((p) => `${sx(p.x).toFixed(1)},${sy(derivMode ? p.rate_of_change : p.mean).toFixed(1)}`)
+              .join(" "),
+            fill: "none",
+            stroke: color,
+            "stroke-width": "2.5",
+            "stroke-dasharray": dash || null,
+          })
+        );
+      }
+      for (const p of activePts) {
+        const yv = derivMode ? p.rate_of_change : p.mean;
+        const info = derivMode
+          ? `${s.name} · ${timeAttr.original_name}=${p.x_label}: Δy/Δt=${fmtNum(yv)}`
+          : `${s.name} · ${timeAttr.original_name}=${p.x_label}: mean=${fmtNum(p.mean)} (95% CI [${fmtNum(p.ci95_low)}, ${fmtNum(p.ci95_high)}], n=${p.n})`;
+        appendShapeMarker(svg, kind, sx(p.x), sy(yv), 4.4, info, null, color);
+      }
+    });
+
+    if (seriesList.length > 1) {
+      drawColoredLegend(
+        svg,
+        seriesList.slice(0, SERIES_COUNT).map((ser, idx) => ({
+          kind: seriesKind(idx),
+          color: seriesColor(idx),
+          label: truncateLabel(ser.name, 14),
+        })),
+        m.left + plotW,
+        16
+      );
+    }
+
+    el.assocSvgHost.appendChild(svg);
+
+    const badges = seriesList.slice(0, 4).map((s) => ({
+      label: seriesList.length > 1 ? `${s.name} ρ` : "Spearman Trend ρ",
+      value:
+        s.trend_rho !== null && s.trend_rho !== undefined
+          ? `${s.trend_rho.toFixed(3)} (p=${fmtP(s.trend_p_value)})`
+          : "--",
+    }));
+    renderInferenceStrip(badges);
+    el.assocFigcaption.textContent = `${model.n_valid} observations across ${orderedTicks.length} ordered timepoints (${model.n_excluded_null} NULL excluded)${derivMode ? " · First-difference velocity Δy/Δt" : " · Hatched bands show 95% CI of mean"}.`;
+
+    const thead = document.createElement("thead");
+    const hr = document.createElement("tr");
+    const headers =
+      seriesList.length > 1
+        ? ["Series", timeAttr.original_name, "n", "Mean", "95% CI", "Δy/Δt"]
+        : [timeAttr.original_name, "n", "Mean", "95% CI", "Sample SD", "Δy/Δt"];
+    for (const h of headers) {
+      const th = document.createElement("th");
+      th.scope = "col";
+      th.textContent = h;
+      hr.appendChild(th);
+    }
+    thead.appendChild(hr);
+    const tbody = document.createElement("tbody");
+    for (const s of seriesList) {
+      for (const p of s.points || []) {
+        const tr = document.createElement("tr");
+        const th = document.createElement("th");
+        th.scope = "row";
+        th.textContent = seriesList.length > 1 ? s.name : p.x_label;
+        tr.appendChild(th);
+        const cells =
+          seriesList.length > 1
+            ? [
+                [timeAttr.original_name, p.x_label],
+                ["n", String(p.n)],
+                ["Mean", fmtNum(p.mean)],
+                ["95% CI", `[${fmtNum(p.ci95_low)}, ${fmtNum(p.ci95_high)}]`],
+                ["Δy/Δt", fmtNum(p.rate_of_change)],
+              ]
+            : [
+                ["n", String(p.n)],
+                ["Mean", fmtNum(p.mean)],
+                ["95% CI", `[${fmtNum(p.ci95_low)}, ${fmtNum(p.ci95_high)}]`],
+                ["Sample SD", fmtNum(p.sd)],
+                ["Δy/Δt", fmtNum(p.rate_of_change)],
+              ];
+        for (const [lbl, val] of cells) {
+          const td = document.createElement("td");
+          td.dataset.label = lbl;
+          td.textContent = val;
+          tr.appendChild(td);
+        }
+        tbody.appendChild(tr);
+      }
+    }
+    el.assocSummaryTable.appendChild(thead);
+    el.assocSummaryTable.appendChild(tbody);
+  }
+
+  function renderCategoricalModelSvg(model, rowAttr, colAttr) {
+    const badges = [];
+    if (model.chi2 !== undefined && model.chi2 !== null) {
+      badges.push({
+        label: "Chi-Square",
+        value: `χ²(${model.dof})=${model.chi2.toFixed(2)}, p=${fmtP(model.p_value)}`,
+      });
+    }
+    if (model.cramers_v !== undefined && model.cramers_v !== null) {
+      badges.push({ label: "Cramér's V", value: model.cramers_v.toFixed(3) });
+    }
+    if (model.low_expected_warning) {
+      badges.push({ pill: true, label: "◇ [SPARSE CELLS E<5]", tone: "yellow", dashed: true });
+    }
+    renderInferenceStrip(badges);
+
+    if (!state.showCatHeatmap) {
+      renderCategoricalBreakdownSvg(state.visibility.rows, rowAttr, colAttr);
+      return;
+    }
+
+    const matrix = model.matrix || [];
+    const colKeys = model.col_keys || [];
+    if (matrix.length === 0 || colKeys.length === 0) {
+      const p = document.createElement("p");
+      p.className = "empty-inline";
+      p.textContent = `No paired categorical observations for ${rowAttr.original_name} × ${colAttr.original_name}.`;
+      el.assocSvgHost.appendChild(p);
+      el.assocFigcaption.textContent = "";
+      return;
+    }
+
+    const W = 760;
+    const labelW = 148;
+    const topPad = 48;
+    const cellH = 38;
+    const plotW = W - labelW - 18;
+    const cellW = Math.max(48, plotW / colKeys.length);
+    const H = Math.max(190, topPad + matrix.length * cellH + 26);
+
+    const svg = makeChartSvg(
+      W,
+      H,
+      "assoc-cat-heatmap",
+      `Standardized Pearson residual heatmap of ${rowAttr.original_name} by ${colAttr.original_name}`
+    );
+
+    // Legend row.
+    sRect(svg, labelW, 6, 12, 12, { fill: "var(--surface)", stroke: "var(--accent-blue)", sw: 2.2 });
+    sText(svg, labelW + 17, 16, "z ≥ +2.0 (enriched)", {
+      size: 10,
+      bold: true,
+      fill: "var(--accent-blue)",
+    });
+    sRect(svg, labelW + 150, 6, 12, 12, {
+      fill: "var(--surface)",
+      stroke: "var(--accent-red)",
+      sw: 2.2,
+      dash: "4 2",
+    });
+    sText(svg, labelW + 167, 16, "z ≤ −2.0 (depleted)", {
+      size: 10,
+      bold: true,
+      fill: "var(--accent-red)",
+    });
+
+    colKeys.forEach((ck, ci) => {
+      const cx = labelW + ci * cellW + cellW / 2;
+      sText(svg, cx, topPad - 10, truncateLabel(ck, 11), {
+        anchor: "middle",
+        size: 10.5,
+        bold: true,
+      });
+    });
+
+    matrix.forEach((rowObj, ri) => {
+      const y = topPad + ri * cellH;
+      sText(svg, labelW - 10, y + 22, truncateLabel(rowObj.row, 18), {
+        anchor: "end",
+        size: 10.5,
+        bold: true,
+      });
+      colKeys.forEach((ck, ci) => {
+        const x = labelW + ci * cellW;
+        const cnt = (rowObj.counts && rowObj.counts[ck]) || 0;
+        const z = (rowObj.std_residuals && rowObj.std_residuals[ck]) || 0;
+        const enriched = z >= 2.0;
+        const depleted = z <= -2.0;
+        const stroke = enriched
+          ? "var(--accent-blue)"
+          : depleted
+            ? "var(--accent-red)"
+            : "var(--border-subtle)";
+        const sw = enriched || depleted ? 2.4 : 1;
+        const dash = depleted ? "4 2" : null;
+        const cellRect = sRect(svg, x + 2, y + 2, cellW - 4, cellH - 4, {
+          fill: "var(--surface-alt)",
+          stroke,
+          sw,
+          dash,
+        });
+        cellRect.setAttribute("tabindex", "0");
+        cellRect.setAttribute("role", "img");
+        cellRect.setAttribute(
+          "aria-label",
+          `${rowAttr.original_name}=${rowObj.row}, ${colAttr.original_name}=${ck}: count=${cnt}, z=${z.toFixed(2)}`
+        );
+        sText(svg, x + cellW / 2, y + 16, String(cnt), {
+          anchor: "middle",
+          size: 11,
+          bold: true,
+          fill: enriched ? "var(--accent-blue)" : depleted ? "var(--accent-red)" : "var(--ink)",
+        });
+        sText(svg, x + cellW / 2, y + 30, `z=${z >= 0 ? "+" : ""}${z.toFixed(1)}`, {
+          anchor: "middle",
+          size: 9.5,
+          fill: enriched ? "var(--accent-blue)" : depleted ? "var(--accent-red)" : "var(--ink-muted)",
+        });
+      });
+    });
+
+    el.assocSvgHost.appendChild(svg);
+    el.assocFigcaption.textContent = `${model.n_valid} paired observations (${model.n_excluded_null} NULL excluded) · Standardized Pearson residuals: solid blue border z ≥ +2.0, dashed red border z ≤ −2.0.`;
+
+    const thead = document.createElement("thead");
+    const hr = document.createElement("tr");
+    for (const h of [rowAttr.original_name, ...colKeys, "Row Total"]) {
+      const th = document.createElement("th");
+      th.scope = "col";
+      th.textContent = h;
+      hr.appendChild(th);
+    }
+    thead.appendChild(hr);
+    const tbody = document.createElement("tbody");
+    for (const rowObj of matrix) {
+      const tr = document.createElement("tr");
+      const th = document.createElement("th");
+      th.scope = "row";
+      th.textContent = rowObj.row;
+      tr.appendChild(th);
+      for (const ck of colKeys) {
+        const td = document.createElement("td");
+        td.dataset.label = ck;
+        const cnt = (rowObj.counts && rowObj.counts[ck]) || 0;
+        const z = (rowObj.std_residuals && rowObj.std_residuals[ck]) || 0;
+        td.textContent = `${cnt} (z=${z >= 0 ? "+" : ""}${z.toFixed(1)})`;
+        tr.appendChild(td);
+      }
+      const tdTot = document.createElement("td");
+      tdTot.dataset.label = "Row Total";
+      tdTot.textContent = String(rowObj.total);
+      tr.appendChild(tdTot);
+      tbody.appendChild(tr);
+    }
+    el.assocSummaryTable.appendChild(thead);
+    el.assocSummaryTable.appendChild(tbody);
+  }
+
+  function renderPcaBiplotSvg(model) {
+    if (!model.available) {
+      const p = document.createElement("p");
+      p.className = "empty-inline";
+      p.textContent = model.reason || "PCA biplot requires at least 3 numeric measures and 4 complete rows.";
+      el.assocSvgHost.appendChild(p);
+      el.assocFigcaption.textContent = "";
+      return;
+    }
+
+    const pts = model.points || [];
+    const loadings = model.loadings || [];
+    const varRatios = model.explained_variance_ratio || [0, 0];
+    const pc1Pct = (numOr(varRatios[0]) * 100).toFixed(1);
+    const pc2Pct = (numOr(varRatios[1]) * 100).toFixed(1);
+    const cumPct = (numOr(model.cumulative_variance_2d) * 100).toFixed(1);
+
+    const W = 760;
+    const H = 410;
+    const m = { top: 32, right: 36, bottom: 56, left: 74 };
+    const plotW = W - m.left - m.right;
+    const plotH = H - m.top - m.bottom;
+
+    const xs = pts.map((p) => p[0]);
+    const ys = pts.map((p) => p[1]);
+    const maxAbsX = Math.max(Math.abs(Math.min(...xs)), Math.abs(Math.max(...xs)), 1e-6);
+    const maxAbsY = Math.max(Math.abs(Math.min(...ys)), Math.abs(Math.max(...ys)), 1e-6);
+    const xScale = computeTicks(-maxAbsX, maxAbsX, 5);
+    const yScale = computeTicks(-maxAbsY, maxAbsY, 5);
+    const sx = (v) => m.left + ((v - xScale.min) / (xScale.max - xScale.min)) * plotW;
+    const sy = (v) => m.top + plotH - ((v - yScale.min) / (yScale.max - yScale.min)) * plotH;
+
+    const svg = makeChartSvg(
+      W,
+      H,
+      "assoc-pca-biplot",
+      `Standardized 2D PCA biplot explaining ${cumPct}% variance across ${model.n_features} numeric measures`
+    );
+
+    sLine(svg, m.left, m.top, m.left, m.top + plotH, { sw: 1.75 });
+    sLine(svg, m.left, m.top + plotH, m.left + plotW, m.top + plotH, { sw: 1.75 });
+    for (const tv of xScale.ticks) {
+      sLine(svg, sx(tv), m.top + plotH, sx(tv), m.top + plotH + 6, { sw: 1.5 });
+      sText(svg, sx(tv), m.top + plotH + 20, fmtNum(tv), { anchor: "middle", size: 10.5 });
+    }
+    for (const tv of yScale.ticks) {
+      sLine(svg, m.left - 6, sy(tv), m.left, sy(tv), { sw: 1.5 });
+      sText(svg, m.left - 10, sy(tv) + 4, fmtNum(tv), { anchor: "end", size: 10.5 });
+    }
+    sText(svg, m.left + plotW / 2, H - 12, `PC1 (${pc1Pct}% variance)`, {
+      anchor: "middle",
+      size: 12,
+      bold: true,
+    });
+    const yLbl = sText(svg, 18, m.top + plotH / 2, `PC2 (${pc2Pct}% variance)`, {
+      anchor: "middle",
+      size: 12,
+      bold: true,
+    });
+    yLbl.setAttribute("transform", `rotate(-90 18 ${m.top + plotH / 2})`);
+
+    // Origin crosshairs.
+    const ox = sx(0);
+    const oy = sy(0);
+    sLine(svg, m.left, oy, m.left + plotW, oy, { stroke: "var(--border-subtle)", sw: 1, dash: "4 3" });
+    sLine(svg, ox, m.top, ox, m.top + plotH, { stroke: "var(--border-subtle)", sw: 1, dash: "4 3" });
+
+    const groupLabels = model.group_labels || [];
+    const hasGroups = groupLabels.length > 0;
+    for (const [p1, p2, gIdx, srcRow] of pts) {
+      const useG = hasGroups && gIdx >= 0;
+      const color = useG ? seriesColor(gIdx) : "var(--ink)";
+      const kind = useG ? seriesKind(gIdx) : "circle-solid";
+      const gTxt = useG && groupLabels[gIdx] ? ` (${groupLabels[gIdx]})` : "";
+      appendShapeMarker(
+        svg,
+        kind,
+        sx(p1),
+        sy(p2),
+        3.5,
+        `Row ${srcRow}: PC1=${p1.toFixed(2)}, PC2=${p2.toFixed(2)}${gTxt}`,
+        null,
+        color
+      );
+    }
+
+    // Scaled loading vectors (top 8 attributes by magnitude).
+    if (state.showOverlay && loadings.length > 0) {
+      const maxMag = Math.max(...loadings.map((l) => numOr(l.magnitude, 0)), 1e-6);
+      const scaleX = (maxAbsX * 0.78) / maxMag;
+      const scaleY = (maxAbsY * 0.78) / maxMag;
+      for (const l of loadings.slice(0, 8)) {
+        const vx = sx(numOr(l.pc1) * scaleX);
+        const vy = sy(numOr(l.pc2) * scaleY);
+        sLine(svg, ox, oy, vx, vy, { stroke: "var(--accent-blue)", sw: 2 });
+        sMarker(svg, "diamond-hollow", vx, vy, 3.6, "var(--accent-blue)");
+        const dx = vx >= ox ? 6 : -6;
+        const dy = vy >= oy ? 11 : -5;
+        sText(svg, vx + dx, vy + dy, truncateLabel(l.label, 14), {
+          anchor: vx >= ox ? "start" : "end",
+          size: 10,
+          bold: true,
+          fill: "var(--accent-blue)",
+        });
+      }
+    }
+
+    if (hasGroups) {
+      drawColoredLegend(
+        svg,
+        groupLabels.slice(0, SERIES_COUNT).map((lbl, idx) => ({
+          kind: seriesKind(idx),
+          color: seriesColor(idx),
+          label: truncateLabel(lbl, 14),
+        })),
+        m.left + plotW,
+        16
+      );
+    }
+
+    el.assocSvgHost.appendChild(svg);
+
+    renderInferenceStrip([
+      { label: "Complete Cases", value: `${model.n_complete} / ${model.total_rows}` },
+      { label: "Features", value: String(model.n_features) },
+      { label: "PC1", value: `${pc1Pct}%` },
+      { label: "PC2", value: `${pc2Pct}%` },
+      { label: "2D Cumulative", value: `${cumPct}%` },
+    ]);
+    el.assocFigcaption.textContent = `Standardized SVD PCA biplot on ${model.n_complete} complete-case rows (${model.n_excluded} rows with missing values excluded). Blue vectors show top attribute loadings.`;
+
+    const thead = document.createElement("thead");
+    const hr = document.createElement("tr");
+    for (const h of ["Attribute", "PC1 Loading", "PC2 Loading", "2D Magnitude"]) {
+      const th = document.createElement("th");
+      th.scope = "col";
+      th.textContent = h;
+      hr.appendChild(th);
+    }
+    thead.appendChild(hr);
+    const tbody = document.createElement("tbody");
+    for (const l of loadings) {
+      const tr = document.createElement("tr");
+      const th = document.createElement("th");
+      th.scope = "row";
+      th.textContent = l.label;
+      tr.appendChild(th);
+      for (const [lbl, val] of [
+        ["PC1 Loading", l.pc1.toFixed(4)],
+        ["PC2 Loading", l.pc2.toFixed(4)],
+        ["2D Magnitude", l.magnitude.toFixed(4)],
+      ]) {
+        const td = document.createElement("td");
+        td.dataset.label = lbl;
+        td.textContent = val;
+        tr.appendChild(td);
+      }
+      tbody.appendChild(tr);
+    }
+    el.assocSummaryTable.appendChild(thead);
+    el.assocSummaryTable.appendChild(tbody);
   }
 
   function renderScatterSvg(rows, xAttr, yAttr, attrMap) {
@@ -3013,7 +4715,60 @@
   }
 
   // GRAPH B: ATTRIBUTE DISTRIBUTION & ZERO/NULL INTEGRITY
-  function renderDistributionCard() {
+  function buildDistCacheKey(colName) {
+    return `${state.activeTargetId || ""}::${colName || ""}`;
+  }
+
+  function getDistModelIfCurrent(colName) {
+    if (!state.distModelData) return null;
+    return state.distModelKey === buildDistCacheKey(colName) ? state.distModelData : null;
+  }
+
+  async function fetchDistModel(colName) {
+    if (!state.activeTargetId || !colName) return;
+    const key = buildDistCacheKey(colName);
+    if (state.distModelKey === key && state.distModelData) return;
+
+    if (state.distAbortCtl) {
+      state.distAbortCtl.abort();
+    }
+    const ctl = new AbortController();
+    state.distAbortCtl = ctl;
+    state.distReqSeq += 1;
+    const seq = state.distReqSeq;
+    try {
+      const data = await apiJson(
+        `/api/targets/${encodeURIComponent(state.activeTargetId)}/model?mode=distribution&x=${encodeURIComponent(colName)}`,
+        { signal: ctl.signal }
+      );
+      if (seq !== state.distReqSeq) return;
+      state.distModelKey = key;
+      state.distModelData = data;
+      renderDistributionCard(true);
+    } catch (err) {
+      if (err && err.isCancelled) return;
+    }
+  }
+
+  function formatDistMomentSuffix(distModel) {
+    if (!distModel) return "";
+    const parts = [];
+    if (distModel.skewness !== null && distModel.skewness !== undefined) {
+      parts.push(`Skew=${distModel.skewness.toFixed(2)}`);
+    }
+    if (distModel.excess_kurtosis !== null && distModel.excess_kurtosis !== undefined) {
+      parts.push(`Kurt=${distModel.excess_kurtosis.toFixed(2)}`);
+    }
+    if (distModel.normality_p !== null && distModel.normality_p !== undefined) {
+      parts.push(`JB p=${fmtP(distModel.normality_p)}`);
+    }
+    if (distModel.iqr_outlier_count > 0) {
+      parts.push(`IQR outliers=${distModel.iqr_outlier_count}`);
+    }
+    return parts.length > 0 ? ` · ${parts.join(", ")}` : "";
+  }
+
+  function renderDistributionCard(skipFetch = false) {
     clearNode(el.distSvgHost);
     if (!state.visibility) return;
 
@@ -3023,6 +4778,13 @@
     const attr = attrs.find((a) => a.column_name === state.distCol) || attrs[0];
     if (!attr) return;
 
+    if (el.btnDistHist) {
+      el.btnDistHist.setAttribute("aria-pressed", state.distMode === "hist" ? "true" : "false");
+    }
+    if (el.btnDistEcdf) {
+      el.btnDistEcdf.setAttribute("aria-pressed", state.distMode === "ecdf" ? "true" : "false");
+    }
+
     el.distRoleBadge.textContent = `[${attr.role.toUpperCase()}] ${attr.sqlite_type} / ${attr.logical_type}`;
     el.kpiTotal.textContent = String(attr.n_total);
     el.kpiValid.textContent = String(attr.n_non_null);
@@ -3031,14 +4793,174 @@
 
     const serverHist = (state.visibility.histograms || {})[attr.column_name];
     const summary = attr.numeric_summary || attr.censored_numeric_summary || null;
+    const isNumericLike = Boolean(summary || serverHist);
+    const distModel = getDistModelIfCurrent(attr.column_name);
+    if (!skipFetch && isNumericLike && !distModel) {
+      fetchDistModel(attr.column_name);
+    }
+
+    if (state.distMode === "ecdf" && isNumericLike) {
+      if (distModel && distModel.km_curve) {
+        renderDistributionEcdfSvg(attr, distModel);
+      } else {
+        const p = document.createElement("p");
+        p.className = "empty-inline";
+        p.textContent = "Computing exact ECDF / Kaplan–Meier step curve…";
+        el.distSvgHost.appendChild(p);
+        el.distFigcaption.textContent = "";
+      }
+      return;
+    }
 
     if (serverHist && serverHist.bins && serverHist.bins.length > 0) {
       renderServerHistogramSvg(attr, serverHist, summary);
+      if (distModel) {
+        el.distFigcaption.textContent += formatDistMomentSuffix(distModel);
+      }
     } else if (summary) {
       renderNumericHistogramFallbackSvg(attr, rows, summary);
+      if (distModel) {
+        el.distFigcaption.textContent += formatDistMomentSuffix(distModel);
+      }
     } else {
       renderCategoryBarsSvg(attr);
     }
+  }
+
+  function renderDistributionEcdfSvg(attr, distModel) {
+    const km = distModel.km_curve || {};
+    const pts = km.points || [];
+    if (pts.length === 0) {
+      const p = document.createElement("p");
+      p.className = "empty-inline";
+      p.textContent = `No numeric or censored observations for ECDF / Kaplan–Meier on ${attr.original_name}.`;
+      el.distSvgHost.appendChild(p);
+      el.distFigcaption.textContent = "";
+      return;
+    }
+
+    const survivalMode = Boolean(distModel.has_right_censoring);
+    const W = 540;
+    const H = 266;
+    const m = { top: 26, right: 24, bottom: 50, left: 54 };
+    const plotW = W - m.left - m.right;
+    const plotH = H - m.top - m.bottom;
+
+    const ts = pts.map((p) => p.t);
+    const xScale = computeTicks(Math.min(...ts), Math.max(...ts), 5);
+    const sx = (v) => m.left + ((v - xScale.min) / (xScale.max - xScale.min)) * plotW;
+    const sy = (p) => m.top + plotH - Math.max(0, Math.min(1, p)) * plotH;
+
+    const svg = makeChartSvg(
+      W,
+      H,
+      "dist-ecdf-title",
+      `${survivalMode ? "Kaplan–Meier survival curve" : "Empirical CDF"} for ${formatAttrLabel(attr)}`
+    );
+
+    sLine(svg, m.left, m.top, m.left, m.top + plotH, { sw: 1.75 });
+    sLine(svg, m.left, m.top + plotH, m.left + plotW, m.top + plotH, { sw: 1.75 });
+
+    for (const pTick of [0, 0.25, 0.5, 0.75, 1]) {
+      const py = sy(pTick);
+      sLine(svg, m.left - 5, py, m.left, py, { sw: 1.3 });
+      sText(svg, m.left - 9, py + 4, `${Math.round(pTick * 100)}%`, { anchor: "end", size: 9.5 });
+    }
+    for (const tv of xScale.ticks) {
+      const px = sx(tv);
+      sLine(svg, px, m.top + plotH, px, m.top + plotH + 5, { sw: 1.3 });
+      sText(svg, px, m.top + plotH + 19, fmtNum(tv), { anchor: "middle", size: 9.5 });
+    }
+    sText(svg, m.left + plotW / 2, H - 8, formatAttrLabel(attr), {
+      anchor: "middle",
+      size: 11,
+      bold: true,
+    });
+    const yLbl = sText(
+      svg,
+      14,
+      m.top + plotH / 2,
+      survivalMode ? "Survival S(t)" : "Cumulative F(x)",
+      { anchor: "middle", size: 10.5, bold: true }
+    );
+    yLbl.setAttribute("transform", `rotate(-90 14 ${m.top + plotH / 2})`);
+
+    const buildStepCoords = (getY, startY) => {
+      const coords = [];
+      let prevY = startY;
+      const firstX = sx(pts[0].t);
+      coords.push(`${sx(xScale.min).toFixed(1)},${sy(prevY).toFixed(1)}`);
+      coords.push(`${firstX.toFixed(1)},${sy(prevY).toFixed(1)}`);
+      for (const pt of pts) {
+        const px = sx(pt.t);
+        const ny = getY(pt);
+        coords.push(`${px.toFixed(1)},${sy(prevY).toFixed(1)}`);
+        coords.push(`${px.toFixed(1)},${sy(ny).toFixed(1)}`);
+        prevY = ny;
+      }
+      return coords.join(" ");
+    };
+
+    const startVal = survivalMode ? 1.0 : 0.0;
+    const getMain = (pt) => (survivalMode ? pt.survival : pt.cdf);
+    const getLo = (pt) => (survivalMode ? pt.surv_ci95_low : 1.0 - pt.surv_ci95_high);
+    const getHi = (pt) => (survivalMode ? pt.surv_ci95_high : 1.0 - pt.surv_ci95_low);
+
+    svg.appendChild(
+      svgEl("polyline", {
+        points: buildStepCoords(getHi, startVal),
+        fill: "none",
+        stroke: "var(--accent-blue)",
+        "stroke-width": "1.2",
+        "stroke-dasharray": "4 3",
+      })
+    );
+    svg.appendChild(
+      svgEl("polyline", {
+        points: buildStepCoords(getLo, startVal),
+        fill: "none",
+        stroke: "var(--accent-blue)",
+        "stroke-width": "1.2",
+        "stroke-dasharray": "4 3",
+      })
+    );
+    svg.appendChild(
+      svgEl("polyline", {
+        points: buildStepCoords(getMain, startVal),
+        fill: "none",
+        stroke: "var(--accent-blue)",
+        "stroke-width": "2.4",
+      })
+    );
+
+    // Tick marks for right-censored observations.
+    for (const pt of pts) {
+      if (pt.censored > 0) {
+        sMarker(svg, "plus-stroke", sx(pt.t), sy(getMain(pt)), 4, "var(--accent-red)");
+      }
+    }
+
+    if (survivalMode && km.median_survival !== null && km.median_survival !== undefined) {
+      const mx = sx(km.median_survival);
+      sLine(svg, m.left, sy(0.5), mx, sy(0.5), { stroke: "var(--accent-red)", sw: 1.3, dash: "4 3" });
+      sLine(svg, mx, sy(0.5), mx, m.top + plotH, { stroke: "var(--accent-red)", sw: 1.3, dash: "4 3" });
+      sPill(svg, m.left + plotW - 4, 16, `[MEDIAN S(t)=${fmtNum(km.median_survival)}]`, "var(--accent-red)", {
+        anchor: "end",
+        size: 9.5,
+      });
+    } else if (distModel.n_left_censored > 0) {
+      sPill(svg, m.left + plotW - 4, 16, `[<LOD ${distModel.n_left_censored}]`, "var(--accent-yellow)", {
+        anchor: "end",
+        size: 9.5,
+        dash: "3 2",
+      });
+    }
+
+    el.distSvgHost.appendChild(svg);
+    const kindTxt = survivalMode
+      ? `Kaplan–Meier S(t) · n=${km.n_obs} (${km.n_events} events, ${km.n_right_censored} right-censored [+]) · Dashed = Greenwood 95% CI`
+      : `Exact ECDF F(x) · n=${km.n_obs} · Dashed = Greenwood 95% CI`;
+    el.distFigcaption.textContent = `${kindTxt}${formatDistMomentSuffix(distModel)}`;
   }
 
   function renderServerHistogramSvg(attr, hist, summaryObj) {
@@ -3994,6 +5916,10 @@
     state.assocMode = mode;
     state.logX = false;
     state.logY = false;
+    state.showResiduals = false;
+    state.showDensityGrid = false;
+    state.showDerivative = false;
+    state.showCatHeatmap = false;
     syncAssocControls();
     renderAssociationGraph();
     renderQuickAssociationChips();
@@ -4011,6 +5937,11 @@
   el.modeCategorical.addEventListener("change", () => {
     if (el.modeCategorical.checked) setModeAndRender("categorical");
   });
+  if (el.modePca) {
+    el.modePca.addEventListener("change", () => {
+      if (el.modePca.checked) setModeAndRender("pca");
+    });
+  }
 
   el.assocXSelect.addEventListener("change", () => {
     state.assocX = el.assocXSelect.value;
@@ -4031,9 +5962,55 @@
     renderAssociationGraph();
   });
 
+  if (el.assocTrendModel) {
+    el.assocTrendModel.addEventListener("change", () => {
+      state.trendModel = el.assocTrendModel.value;
+      renderAssociationGraph(true);
+    });
+  }
+
+  if (el.assocErrorMode) {
+    el.assocErrorMode.addEventListener("change", () => {
+      state.errorMode = el.assocErrorMode.value;
+      renderAssociationGraph(true);
+    });
+  }
+
+  if (el.btnToggleResiduals) {
+    el.btnToggleResiduals.addEventListener("click", () => {
+      state.showResiduals = !state.showResiduals;
+      updateViewSwitchButtons();
+      renderAssociationGraph(true);
+    });
+  }
+
+  if (el.btnToggleDensity) {
+    el.btnToggleDensity.addEventListener("click", () => {
+      state.showDensityGrid = !state.showDensityGrid;
+      updateViewSwitchButtons();
+      renderAssociationGraph(true);
+    });
+  }
+
+  if (el.btnToggleDerivative) {
+    el.btnToggleDerivative.addEventListener("click", () => {
+      state.showDerivative = !state.showDerivative;
+      updateViewSwitchButtons();
+      renderAssociationGraph(true);
+    });
+  }
+
+  if (el.btnToggleHeatmap) {
+    el.btnToggleHeatmap.addEventListener("click", () => {
+      state.showCatHeatmap = !state.showCatHeatmap;
+      updateViewSwitchButtons();
+      renderAssociationGraph(true);
+    });
+  }
+
   el.assocOverlayToggle.addEventListener("change", () => {
     state.showOverlay = el.assocOverlayToggle.checked;
-    renderAssociationGraph();
+    renderAssociationGraph(true);
   });
 
   el.assocLogX.addEventListener("change", () => {
@@ -4050,6 +6027,20 @@
     state.distCol = el.distColSelect.value;
     renderDistributionCard();
   });
+
+  if (el.btnDistHist) {
+    el.btnDistHist.addEventListener("click", () => {
+      state.distMode = "hist";
+      renderDistributionCard();
+    });
+  }
+
+  if (el.btnDistEcdf) {
+    el.btnDistEcdf.addEventListener("click", () => {
+      state.distMode = "ecdf";
+      renderDistributionCard();
+    });
+  }
 
   el.btnJumpOrganize.addEventListener("click", () => {
     selectTab(el.tabs[2], { moveFocus: true });

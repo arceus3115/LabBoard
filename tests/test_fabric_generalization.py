@@ -385,7 +385,7 @@ def test_censored_numeric_summary_preserves_raw_text_and_warnings() -> None:
         )
         assert analyte.censored_numeric_summary.max == pytest.approx(float(np.max(expected)))
         assert analyte.censored_numeric_summary.stddev == pytest.approx(
-            float(np.std(expected, ddof=0))
+            float(np.std(expected, ddof=1))
         )
 
         # Raw SQLite storage remains completely untouched.

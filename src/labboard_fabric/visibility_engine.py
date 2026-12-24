@@ -230,9 +230,41 @@ class NumericPanel:
         z0 = self.z0[:, idx]
         mf = self.mask[:, idx].astype(np.float64)
         n, sx, sxx, sxy = _moments(z0, mf)
-        return _pearson_from_moments(
+        out = _pearson_from_moments(
             n, sx, sxx, sxy, self.mean[idx], self.std[idx], self.is_constant()[idx]
         )
+        # Two-pass subset-centered refinement whenever differing missingness could trigger
+        # catastrophic cancellation in one-pass standardized moments (e.g. 1e9 + delta offsets).
+        n_valid_sel = self.n_valid[idx]
+        vx_est = out.pop("_vx")
+        vy_est = vx_est.T
+        k = len(cols)
+        for a in range(k):
+            for b in range(a + 1, k):
+                n_ab = int(n[a, b])
+                if n_ab < 3:
+                    continue
+                partial_mask = n_ab < int(n_valid_sel[a]) or n_ab < int(n_valid_sel[b])
+                if not partial_mask:
+                    continue
+                low_var = vx_est[a, b] <= 1e-4 or vy_est[a, b] <= 1e-4
+                near_unity = bool(out["fit"][a, b]) and abs(float(out["r"][a, b])) > 0.999999
+                if not (low_var or not bool(out["fit"][a, b]) or near_unity):
+                    continue
+                ci, cj = int(idx[a]), int(idx[b])
+                sub = self.mask[:, ci] & self.mask[:, cj]
+                xs = self.x[sub, ci]
+                ys = self.x[sub, cj]
+                r_val, slope_ab, intercept_ab, slope_ba, intercept_ba, fit_ok = _two_pass_pair(
+                    xs, ys
+                )
+                out["fit"][a, b] = out["fit"][b, a] = fit_ok
+                out["r"][a, b] = out["r"][b, a] = r_val
+                out["slope"][a, b] = slope_ab
+                out["intercept"][a, b] = intercept_ab
+                out["slope"][b, a] = slope_ba
+                out["intercept"][b, a] = intercept_ba
+        return out
 
     # ----- Spearman (tie-aware average ranks, pairwise-complete) --------------------------------
     def _tie_index(self, j: int) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
@@ -307,8 +339,19 @@ class NumericPanel:
             vy = vx.T
             for k in same_idx:
                 a, b = pos[pairs[k][0]], pos[pairs[k][1]]
-                if n[a, b] >= 3 and vx[a, b] > _VAR_EPS and vy[a, b] > _VAR_EPS:
+                if n[a, b] >= 3 and vx[a, b] > 1e-4 and vy[a, b] > 1e-4:
                     out[k] = cov[a, b] / math.sqrt(vx[a, b] * vy[a, b])
+                elif n[a, b] >= 3:
+                    ci, cj = pairs[k]
+                    sub = mask[:, ci] & mask[:, cj]
+                    ri_sub = self.own_ranks(ci)[sub]
+                    rj_sub = self.own_ranks(cj)[sub]
+                    dri = ri_sub - float(ri_sub.mean())
+                    drj = rj_sub - float(rj_sub.mean())
+                    sii = float(dri @ dri)
+                    sjj = float(drj @ drj)
+                    if sii > 1e-12 and sjj > 1e-12:
+                        out[k] = max(-1.0, min(1.0, float(dri @ drj) / math.sqrt(sii * sjj)))
         for k, (i, j) in enumerate(pairs):
             if cls[i] == cls[j]:
                 continue
@@ -317,14 +360,42 @@ class NumericPanel:
             n = int(np.count_nonzero(sub))
             if n < 3:
                 continue
-            ri = self.ranks_under(i, sub) if bool((mi > mj).any()) else self.own_ranks(i)
-            rj = self.ranks_under(j, sub) if bool((mj > mi).any()) else self.own_ranks(j)
-            sx, sy = float(ri.sum()), float(rj.sum())
-            vx = float(ri @ ri) / n - (sx / n) ** 2
-            vy = float(rj @ rj) / n - (sy / n) ** 2
-            if vx > 1e-9 and vy > 1e-9:
-                out[k] = (float(ri @ rj) / n - sx * sy / (n * n)) / math.sqrt(vx * vy)
+            ri = (self.ranks_under(i, sub) if bool((mi > mj).any()) else self.own_ranks(i))[sub]
+            rj = (self.ranks_under(j, sub) if bool((mj > mi).any()) else self.own_ranks(j))[sub]
+            dri = ri - float(ri.mean())
+            drj = rj - float(rj.mean())
+            sii = float(dri @ dri)
+            sjj = float(drj @ drj)
+            if sii > 1e-12 and sjj > 1e-12:
+                out[k] = max(-1.0, min(1.0, float(dri @ drj) / math.sqrt(sii * sjj)))
         return out
+
+
+def _two_pass_pair(
+    xs: np.ndarray, ys: np.ndarray
+) -> tuple[float, float, float, float, float, bool]:
+    """Exact two-pass centered Pearson r and OLS fits for both (x->y) and (y->x)."""
+    if xs.size < 3:
+        return math.nan, math.nan, math.nan, math.nan, math.nan, False
+    if float(xs.max()) == float(xs.min()) or float(ys.max()) == float(ys.min()):
+        return math.nan, math.nan, math.nan, math.nan, math.nan, False
+    mx = float(xs.mean())
+    my = float(ys.mean())
+    dx = xs - mx
+    dy = ys - my
+    sxx = float(dx @ dx)
+    syy = float(dy @ dy)
+    tol_x = (1e-14 * max(1.0, float(np.abs(xs).max()))) ** 2
+    tol_y = (1e-14 * max(1.0, float(np.abs(ys).max()))) ** 2
+    if sxx <= tol_x or syy <= tol_y:
+        return math.nan, math.nan, math.nan, math.nan, math.nan, False
+    sxy = float(dx @ dy)
+    r_val = max(-1.0, min(1.0, sxy / math.sqrt(sxx * syy)))
+    slope_ab = sxy / sxx
+    intercept_ab = my - slope_ab * mx
+    slope_ba = sxy / syy
+    intercept_ba = mx - slope_ba * my
+    return r_val, slope_ab, intercept_ab, slope_ba, intercept_ba, True
 
 
 def _pearson_from_moments(
@@ -351,7 +422,7 @@ def _pearson_from_moments(
         mean_x_sub = mean[:, None] + std[:, None] * mx
         mean_y_sub = mean[None, :] + std[None, :] * my
         intercept = mean_y_sub - slope * mean_x_sub
-    return {"n": n, "r": r, "slope": slope, "intercept": intercept, "fit": fit}
+    return {"n": n, "r": r, "slope": slope, "intercept": intercept, "fit": fit, "_vx": vx}
 
 
 def downsample_indices(n: int, limit: int = SCATTER_MAX_POINTS) -> np.ndarray:
@@ -381,7 +452,14 @@ def group_sums(
     return {"n": cnt, "s1": s1, "s2": s2}
 
 
-def eta_squared(sums: dict[str, np.ndarray]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+def eta_squared(
+    sums: dict[str, np.ndarray],
+    *,
+    panel: NumericPanel | None = None,
+    cols: Sequence[int] | None = None,
+    codes: np.ndarray | None = None,
+    n_groups: int | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Return ``(eta_sq, n_total, n_nonempty_groups)`` per measure column."""
     cnt, s1, s2 = sums["n"], sums["s1"], sums["s2"]
     n_tot = cnt.sum(axis=0)
@@ -392,7 +470,36 @@ def eta_squared(sums: dict[str, np.ndarray]) -> tuple[np.ndarray, np.ndarray, np
         between_terms = np.where(cnt > 0, s1 * s1 / np.maximum(cnt, 1.0), 0.0)
     ss_between = between_terms.sum(axis=0) - s1_tot * s1_tot / n_safe
     eta = np.where(ss_total > _VAR_EPS * n_safe, ss_between / np.maximum(ss_total, 1e-300), 0.0)
-    return np.clip(eta, 0.0, 1.0), n_tot, (cnt > 0).sum(axis=0)
+    eta = np.clip(eta, 0.0, 1.0)
+    n_nonempty = (cnt > 0).sum(axis=0)
+
+    # Two-pass subset-centered refinement when group missingness or offsets can cancel ss_total.
+    if panel is not None and cols is not None and codes is not None and n_groups is not None:
+        valid_group = codes >= 0
+        for out_col, col_idx in enumerate(cols):
+            if n_nonempty[out_col] < 2 or n_tot[out_col] <= 1:
+                continue
+            partial = int(n_tot[out_col]) < int(panel.n_valid[col_idx])
+            if not partial and ss_total[out_col] > 1e-4 * n_safe[out_col]:
+                continue
+            sub = valid_group & panel.mask[:, col_idx]
+            vals = panel.x[sub, col_idx]
+            if vals.size < 2 or float(vals.max()) == float(vals.min()):
+                eta[out_col] = 0.0
+                continue
+            dev = vals - float(vals.mean())
+            exact_tot = float(dev @ dev)
+            if exact_tot <= 0.0:
+                eta[out_col] = 0.0
+                continue
+            c_sub = codes[sub].astype(np.int64)
+            g_cnt = np.bincount(c_sub, minlength=n_groups).astype(np.float64)
+            g_sum = np.bincount(c_sub, weights=dev, minlength=n_groups)
+            nz = g_cnt > 0
+            exact_between = float((g_sum[nz] * g_sum[nz] / g_cnt[nz]).sum())
+            eta[out_col] = float(np.clip(exact_between / exact_tot, 0.0, 1.0))
+
+    return eta, n_tot, n_nonempty
 
 
 def segment_box_stats(

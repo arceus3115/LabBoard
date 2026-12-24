@@ -35,6 +35,7 @@ from labboard_fabric.models import (
 )
 from labboard_fabric.visibility_api import (
     compute_entity_overlap_upset_fallback,
+    compute_target_model_payload,
     compute_visibility_payload,
 )
 from labboard_fabric.workspace import FabricWorkspace
@@ -664,6 +665,25 @@ class LabBoardMiddleware:
                         with self._locked_operation():
                             payload = compute_visibility_payload(
                                 self._workspace, target_id, row_limit=row_limit, offset=offset
+                            )
+                        return _json_response(200, payload)
+                    if action == "model":
+                        mode_raw = query.get("mode", ["scatter"])[0].strip().lower()
+                        x_param = query.get("x", [""])[0].strip() or None
+                        y_param = query.get("y", [""])[0].strip() or None
+                        g_param = query.get("group", [""])[0].strip() or None
+                        log_x = query.get("log_x", ["0"])[0].strip().lower() in ("1", "true", "yes")
+                        log_y = query.get("log_y", ["0"])[0].strip().lower() in ("1", "true", "yes")
+                        with self._locked_operation():
+                            payload = compute_target_model_payload(
+                                self._workspace,
+                                target_id,
+                                mode=mode_raw,
+                                x_col=x_param,
+                                y_col=y_param,
+                                group_col=g_param,
+                                log_x=log_x,
+                                log_y=log_y,
                             )
                         return _json_response(200, payload)
                     if action == "rows":
