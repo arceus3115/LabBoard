@@ -91,6 +91,21 @@ def test_static_frontend_security_accessibility_and_monochrome_invariants() -> N
     assert 'id="btn-upload-submit"' not in html_text
     assert 'id="assoc-readout"' not in html_text
     assert 'class="logs-hint"' not in html_text
+    # New advanced modeling & graphing controls present with accessible semantic hooks.
+    for new_id in (
+        "mode-pca",
+        "assoc-trend-model",
+        "assoc-error-mode",
+        "btn-toggle-residuals",
+        "btn-toggle-density",
+        "btn-toggle-derivative",
+        "btn-toggle-heatmap",
+        "assoc-inference-strip",
+        "assoc-posthoc-table",
+        "btn-dist-hist",
+        "btn-dist-ecdf",
+    ):
+        assert f'id="{new_id}"' in html_text
     assert "Theme: Dark" in html_text
     assert "Theme: Terminal" not in js_text
     assert "Theme: Auto" not in html_text
@@ -926,4 +941,154 @@ def test_live_http_server_loopback_transport() -> None:
         server.shutdown()
         server.server_close()
         thread.join(timeout=3.0)
+        mw.close()
+
+
+def test_model_endpoint_all_six_modes_aligned_stratification_and_warnings() -> None:
+    mw = LabBoardMiddleware(":memory:")
+    try:
+        # 1. Exercise all 6 modes on a dataset with groups, temporal year, <LOD, and 4 measures.
+        lines = ["sample_id,cohort,batch,year,dose,response,biomarker,assay_lod"]
+        for i in range(40):
+            cohort = "Ctrl" if i < 20 else "Drug"
+            batch = "B1" if i % 2 == 0 else "B2"
+            year = 2021 + (i % 4)
+            dose = round(0.5 * (1.28**i), 4)
+            resp = round(10.0 + 90.0 / (1.0 + (dose / 45.0) ** 1.5) + ((i % 5) - 2) * 0.4, 3)
+            bio = round((12.0 if cohort == "Ctrl" else 22.0) + (i % 6) * 0.8, 3)
+            lod = "<0.2" if i % 8 == 0 else f"{round(1.0 + i * 0.3, 2)}"
+            lines.append(f"S{i:03d},{cohort},{batch},{year},{dose},{resp},{bio},{lod}")
+        ds = mw.workspace.add_dataset_bytes(
+            ("\n".join(lines) + "\n").encode("utf-8"), source_name="assay_rich.csv"
+        )[0]
+        tid = ds.dataset_id
+
+        # Scatter mode (4PL dose-response + multi-model comparison).
+        r_sc = mw.dispatch("GET", f"/api/targets/{tid}/model?mode=scatter&x=dose&y=response", {})
+        assert r_sc.status == 200
+        d_sc = json.loads(r_sc.body.decode("utf-8"))
+        assert d_sc["mode"] == "scatter"
+        assert d_sc["n_paired"] == 40
+        assert d_sc["models"]["four_param_logistic"]["converged"] is True
+        assert "ols_linear" in d_sc["models"]
+        assert "lowess" in d_sc["models"]
+
+        # Swapped axes parity: r(x, y) == r(y, x) and slope_xy * slope_yx == r^2.
+        r_xy = mw.dispatch(
+            "GET", f"/api/targets/{tid}/model?mode=scatter&x=bio_none&y=response", {}
+        )
+        assert r_xy.status == 400
+        r_ab = mw.dispatch(
+            "GET", f"/api/targets/{tid}/model?mode=scatter&x=biomarker&y=response", {}
+        )
+        r_ba = mw.dispatch(
+            "GET", f"/api/targets/{tid}/model?mode=scatter&x=response&y=biomarker", {}
+        )
+        assert r_ab.status == 200 and r_ba.status == 200
+        ols_ab = json.loads(r_ab.body.decode("utf-8"))["models"]["ols_linear"]
+        ols_ba = json.loads(r_ba.body.decode("utf-8"))["models"]["ols_linear"]
+        assert abs(ols_ab["r"] - ols_ba["r"]) < 1e-4
+        assert abs(ols_ab["slope"] * ols_ba["slope"] - ols_ab["r_squared"]) < 1e-3
+
+        # Grouped mode (Welch t, Mann-Whitney U, violin profile, Holm post-hoc).
+        r_gr = mw.dispatch("GET", f"/api/targets/{tid}/model?mode=grouped&x=cohort&y=biomarker", {})
+        assert r_gr.status == 200
+        d_gr = json.loads(r_gr.body.decode("utf-8"))
+        assert "welch_t" in d_gr["tests"]
+        assert "mann_whitney_u" in d_gr["tests"]
+        assert d_gr["groups"][0]["violin_profile"] is not None
+
+        # Temporal mode (95% CI + rate_of_change).
+        r_tm = mw.dispatch("GET", f"/api/targets/{tid}/model?mode=temporal&x=year&y=biomarker", {})
+        assert r_tm.status == 200
+        d_tm = json.loads(r_tm.body.decode("utf-8"))
+        assert len(d_tm["series"]) == 1
+        assert any(p["rate_of_change"] is not None for p in d_tm["series"][0]["points"])
+
+        # Categorical mode (chi2, dof, p_value, std_residuals).
+        r_ct = mw.dispatch("GET", f"/api/targets/{tid}/model?mode=categorical&x=cohort&y=batch", {})
+        assert r_ct.status == 200
+        d_ct = json.loads(r_ct.body.decode("utf-8"))
+        assert d_ct["dof"] == 1
+        assert "std_residuals" in d_ct["matrix"][0]
+
+        # PCA mode.
+        r_pca = mw.dispatch("GET", f"/api/targets/{tid}/model?mode=pca&group=cohort", {})
+        assert r_pca.status == 200
+        d_pca = json.loads(r_pca.body.decode("utf-8"))
+        assert d_pca["available"] is True
+        assert len(d_pca["explained_variance_ratio"]) >= 2
+
+        # Distribution mode (<LOD censored warning + ECDF/KM).
+        r_dist = mw.dispatch("GET", f"/api/targets/{tid}/model?mode=distribution&x=assay_lod", {})
+        assert r_dist.status == 200
+        d_dist = json.loads(r_dist.body.decode("utf-8"))
+        assert d_dist["n_left_censored"] == 5
+        assert d_dist["km_curve"]["n_obs"] == 35
+        r_lod_sc = mw.dispatch(
+            "GET", f"/api/targets/{tid}/model?mode=scatter&x=biomarker&y=assay_lod", {}
+        )
+        assert r_lod_sc.status == 200
+        d_lod_sc = json.loads(r_lod_sc.body.decode("utf-8"))
+        assert d_lod_sc["censored_warning"] is True
+        assert d_lod_sc["n_censored_excluded"] == 5
+
+        # Invalid mode -> 400, unknown target -> 404.
+        assert mw.dispatch("GET", f"/api/targets/{tid}/model?mode=bogus", {}).status == 400
+        assert mw.dispatch("GET", "/api/targets/missing_id/model?mode=pca", {}).status == 404
+
+        # 2. 3,600-row aligned union (1,600 + 2,000): stratified scatter MUST contain BOTH sources!
+        s1_lines = ["sid,x_val,y_val"] + [
+            f"A{i:04d},{1.0 + i * 0.01:.3f},{2.0 + i * 0.02:.3f}" for i in range(1600)
+        ]
+        s2_lines = ["sid,x_val,y_val"] + [
+            f"B{i:04d},{50.0 + i * 0.01:.3f},{100.0 + i * 0.02:.3f}" for i in range(2000)
+        ]
+        ds1 = mw.workspace.add_dataset_bytes(
+            ("\n".join(s1_lines) + "\n").encode(), source_name="u1.csv"
+        )[0]
+        ds2 = mw.workspace.add_dataset_bytes(
+            ("\n".join(s2_lines) + "\n").encode(), source_name="u2.csv"
+        )[0]
+        st_al, al_body = _dispatch_json_post(
+            mw,
+            "/api/views/align",
+            {"dataset_ids": [ds1.dataset_id, ds2.dataset_id], "title": "union_3600"},
+        )
+        assert st_al == 201
+        al_id = al_body["descriptor"]["target_id"]
+        r_u = mw.dispatch("GET", f"/api/targets/{al_id}/model?mode=scatter&x=x_val&y=y_val", {})
+        assert r_u.status == 200
+        d_u = json.loads(r_u.body.decode("utf-8"))
+        assert d_u["n_paired"] == 3600
+        assert d_u["density_grid"] is not None
+        strata_seen = {pt[2] for pt in d_u["points"]}
+        assert {0, 1}.issubset(strata_seen)
+
+        # 3. 1:N entity link sets pseudoreplication_warning on left-only associations.
+        left_1n = b"subj,age,height\nS1,30,170\nS2,40,180\nS3,50,175\nS4,60,165\n"
+        right_1n = (
+            b"subj,visit,score\n"
+            b"S1,1,10\nS1,2,12\nS1,3,11\n"
+            b"S2,1,20\nS2,2,21\n"
+            b"S3,1,15\nS3,2,16\n"
+            b"S4,1,25\nS4,2,24\n"
+        )
+        d_l = mw.workspace.add_dataset_bytes(left_1n, source_name="l1n.csv")[0]
+        d_r = mw.workspace.add_dataset_bytes(right_1n, source_name="r1n.csv")[0]
+        st_lk, lk_body = _dispatch_json_post(
+            mw,
+            "/api/views/link",
+            {"left_id": d_l.dataset_id, "right_id": d_r.dataset_id, "title": "link_1n"},
+        )
+        assert st_lk == 201
+        lk_id = lk_body["descriptor"]["target_id"]
+        r_ps = mw.dispatch("GET", f"/api/targets/{lk_id}/model?mode=scatter&x=age&y=height", {})
+        assert r_ps.status == 200
+        d_ps = json.loads(r_ps.body.decode("utf-8"))
+        assert d_ps["pseudoreplication_warning"] is True
+        r_cross = mw.dispatch("GET", f"/api/targets/{lk_id}/model?mode=scatter&x=age&y=score", {})
+        assert r_cross.status == 200
+        assert json.loads(r_cross.body.decode("utf-8"))["pseudoreplication_warning"] is False
+    finally:
         mw.close()
