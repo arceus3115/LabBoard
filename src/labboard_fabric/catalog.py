@@ -241,7 +241,7 @@ def _summarize_finite_array(finite: np.ndarray) -> NumericSummary:
         mean=float(np.mean(finite)),
         p75=float(p75),
         max=float(np.max(finite)),
-        stddev=float(np.std(finite, ddof=0)),
+        stddev=float(np.std(finite, ddof=1)) if finite.size >= 2 else 0.0,
     )
 
 

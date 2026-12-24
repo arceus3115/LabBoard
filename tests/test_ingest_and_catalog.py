@@ -97,7 +97,7 @@ def test_csv_ingest_catalog_profiling_and_invariants() -> None:
         )
         assert vol_attr.numeric_summary.max == pytest.approx(float(np.max(expected_vals)))
         assert vol_attr.numeric_summary.stddev == pytest.approx(
-            float(np.std(expected_vals, ddof=0))
+            float(np.std(expected_vals, ddof=1))
         )
 
         # Temporal, categorical, boolean, and free-text roles.
