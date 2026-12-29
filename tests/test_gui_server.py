@@ -196,7 +196,7 @@ def test_static_serving_csp_and_path_traversal_guard() -> None:
         assert hdrs["cache-control"] == "no-store"
         assert "connect-src 'self'" in hdrs["content-security-policy"]
         assert hdrs["x-content-type-options"] == "nosniff"
-        assert b"LABBOARD // DATA FABRIC" in resp.body
+        assert b'<h1 id="main-heading" tabindex="-1">LABBOARD' in resp.body
 
         for asset, expected_mime in (
             ("/static/styles.css", "text/css"),
@@ -913,7 +913,7 @@ def test_live_http_server_loopback_transport() -> None:
                 resp2 = conn2.getresponse()
                 html = resp2.read()
                 assert resp2.status == 200
-                assert b"LABBOARD // DATA FABRIC" in html
+                assert b'<h1 id="main-heading" tabindex="-1">LABBOARD' in html
             finally:
                 conn2.close()
 
@@ -1090,5 +1090,450 @@ def test_model_endpoint_all_six_modes_aligned_stratification_and_warnings() -> N
         r_cross = mw.dispatch("GET", f"/api/targets/{lk_id}/model?mode=scatter&x=age&y=score", {})
         assert r_cross.status == 200
         assert json.loads(r_cross.body.decode("utf-8"))["pseudoreplication_warning"] is False
+    finally:
+        mw.close()
+
+
+_NODE_FRONTEND_HARNESS = r"""
+const fs = require("node:fs");
+const vm = require("node:vm");
+
+const config = JSON.parse(fs.readFileSync(0, "utf8"));
+const html = fs.readFileSync(config.indexHtmlPath, "utf8");
+const jsCode = fs.readFileSync(config.appJsPath, "utf8");
+
+class MockNode {
+  constructor(tagName, ns = null) {
+    this.tagName = String(tagName || "").toLowerCase();
+    this.namespaceURI = ns;
+    this.attrs = {};
+    this.childNodes = [];
+    this.parentNode = null;
+    this.dataset = {};
+    this.listeners = new Map();
+    this.hidden = false;
+    this.disabled = false;
+    this.checked = false;
+    this.open = false;
+    this.tabIndex = 0;
+    this.className = "";
+    this.classList = {
+      add() {},
+      remove() {},
+    };
+    this._value = "";
+    this._text = "";
+    this.selected = false;
+    this.files = [];
+  }
+  get firstChild() {
+    return this.childNodes[0] || null;
+  }
+  get textContent() {
+    if (this.childNodes.length === 0) return this._text;
+    return this.childNodes.map((c) => c.textContent).join("");
+  }
+  set textContent(v) {
+    this.childNodes = [];
+    this._text = v === null || v === undefined ? "" : String(v);
+  }
+  get value() {
+    if (this.tagName === "select") {
+      const opts = this.childNodes.filter((c) => c.tagName === "option");
+      const sel = opts.find((o) => o.selected) || opts[0];
+      return sel ? sel.value : this._value;
+    }
+    return this._value;
+  }
+  set value(v) {
+    this._value = String(v);
+    if (this.tagName === "select") {
+      for (const c of this.childNodes) {
+        if (c.tagName === "option") {
+          c.selected = c.value === this._value;
+        }
+      }
+    }
+  }
+  appendChild(child) {
+    child.parentNode = this;
+    this.childNodes.push(child);
+    return child;
+  }
+  removeChild(child) {
+    const idx = this.childNodes.indexOf(child);
+    if (idx >= 0) this.childNodes.splice(idx, 1);
+    child.parentNode = null;
+    return child;
+  }
+  setAttribute(k, v) {
+    this.attrs[k] = String(v);
+    if (k === "id") this.id = String(v);
+    if (k === "class") this.className = String(v);
+    if (k === "value") this.value = String(v);
+    if (k.startsWith("data-")) {
+      const camel = k.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+      this.dataset[camel] = String(v);
+    }
+  }
+  getAttribute(k) {
+    return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null;
+  }
+  removeAttribute(k) {
+    delete this.attrs[k];
+  }
+  addEventListener(type, fn) {
+    if (!this.listeners.has(type)) this.listeners.set(type, []);
+    this.listeners.get(type).push(fn);
+  }
+  dispatchEvent(evt) {
+    const list = this.listeners.get(evt.type) || [];
+    for (const fn of list) fn(evt);
+  }
+  querySelectorAll(sel) {
+    const out = [];
+    const walk = (node) => {
+      for (const ch of node.childNodes) {
+        const isCb = ch.tagName === "input" && ch.attrs.type === "checkbox";
+        if (sel === 'input[type="checkbox"]:checked' && isCb && ch.checked) {
+          out.push(ch);
+        } else if (sel === 'input[type="checkbox"]' && isCb) {
+          out.push(ch);
+        }
+        walk(ch);
+      }
+    };
+    walk(this);
+    return out;
+  }
+  contains(other) {
+    return other === this;
+  }
+  focus() {}
+  scrollIntoView() {}
+  showModal() {
+    this.open = true;
+  }
+  close() {
+    this.open = false;
+  }
+}
+
+const byId = new Map();
+const tagRe = /<([a-zA-Z0-9]+)([^>]*)\bid="([^"]+)"([^>]*)>/g;
+let match;
+while ((match = tagRe.exec(html)) !== null) {
+  const [, tag, pre, id, post] = match;
+  const node = new MockNode(tag);
+  node.id = id;
+  node.attrs.id = id;
+  const fullAttrs = pre + " " + post;
+  if (/\bchecked\b/.test(fullAttrs)) node.checked = true;
+  if (/\bhidden\b/.test(fullAttrs)) node.hidden = true;
+  const roleM = /role="([^"]+)"/.exec(fullAttrs);
+  if (roleM) node.attrs.role = roleM[1];
+  const panelM = /data-panel="([^"]+)"/.exec(fullAttrs);
+  if (panelM) node.dataset.panel = panelM[1];
+  byId.set(id, node);
+}
+
+const uploadSilo = new MockNode("section");
+const tabs = Array.from(byId.values()).filter((n) => n.attrs.role === "tab");
+const panels = Array.from(byId.values()).filter((n) => n.attrs.role === "tabpanel");
+
+const documentObj = {
+  documentElement: { dataset: {} },
+  getElementById(id) {
+    return byId.get(id) || null;
+  },
+  querySelector(sel) {
+    if (sel === ".upload-silo") return uploadSilo;
+    return null;
+  },
+  querySelectorAll(sel) {
+    if (sel === '[role="tab"]') return tabs;
+    if (sel === '[role="tabpanel"]') return panels;
+    return [];
+  },
+  createElement(tag) {
+    return new MockNode(tag);
+  },
+  createElementNS(ns, tag) {
+    return new MockNode(tag, ns);
+  },
+  createTextNode(txt) {
+    const n = new MockNode("#text");
+    n._text = String(txt);
+    return n;
+  },
+};
+
+const pendingTimers = new Set();
+const windowObj = {
+  addEventListener() {},
+  setTimeout(fn, ms) {
+    const t = setTimeout(fn, Math.min(ms || 0, 5));
+    pendingTimers.add(t);
+    return t;
+  },
+  clearTimeout(t) {
+    clearTimeout(t);
+    pendingTimers.delete(t);
+  },
+  setInterval() {
+    return 1;
+  },
+  clearInterval() {},
+};
+
+const routes = config.routes;
+async function mockFetch(url) {
+  const key = String(url);
+  let payload = routes[key];
+  if (payload === undefined) {
+    for (const [k, v] of Object.entries(routes)) {
+      if (key.startsWith(k)) {
+        payload = v;
+        break;
+      }
+    }
+  }
+  if (payload === undefined) {
+    return {
+      ok: false,
+      status: 404,
+      statusText: "Not Found",
+      async json() {
+        return { error: { type: "NotFound", message: `Unmocked URL: ${key}` } };
+      },
+    };
+  }
+  return {
+    ok: true,
+    status: 200,
+    statusText: "OK",
+    async json() {
+      return JSON.parse(JSON.stringify(payload));
+    },
+  };
+}
+
+const sandbox = {
+  window: windowObj,
+  document: documentObj,
+  navigator: { sendBeacon() {} },
+  fetch: mockFetch,
+  AbortController,
+  URLSearchParams,
+  FormData: class {},
+  XMLHttpRequest: class {},
+  console,
+  Math,
+  Number,
+  String,
+  Array,
+  Object,
+  Map,
+  Set,
+  Date,
+  JSON,
+  Error,
+  Promise,
+  encodeURIComponent,
+  decodeURIComponent,
+  setTimeout: windowObj.setTimeout,
+  clearTimeout: windowObj.clearTimeout,
+  setInterval: windowObj.setInterval,
+  clearInterval: windowObj.clearInterval,
+};
+
+vm.createContext(sandbox);
+vm.runInContext(jsCode, sandbox, { filename: "app.js" });
+
+function flush() {
+  return new Promise((resolve) => setTimeout(resolve, 25));
+}
+
+function serializeTree(node) {
+  if (!node) return null;
+  return {
+    tag: node.tagName,
+    attrs: node.attrs,
+    text: node.childNodes.length === 0 ? node._text : undefined,
+    children: node.childNodes.map(serializeTree),
+  };
+}
+
+(async () => {
+  await flush();
+  await flush();
+
+  const trendSelect = byId.get("assoc-trend-model");
+  const modeScatter = byId.get("mode-scatter");
+  const overlayToggle = byId.get("assoc-overlay-toggle");
+  const svgHost = byId.get("assoc-svg-host");
+  const targetRail = byId.get("target-rail");
+
+  const getTrendState = () => ({
+    value: trendSelect.value,
+    options: trendSelect.childNodes.map((o) => ({
+      value: o.value,
+      label: o.textContent,
+      selected: Boolean(o.selected),
+    })),
+  });
+
+  const results = { steps: [] };
+
+  for (const step of config.steps || []) {
+    if (step.action === "snapshot_trend") {
+      results.steps.push({ name: step.name, trend: getTrendState() });
+    } else if (step.action === "select_scatter") {
+      modeScatter.checked = true;
+      modeScatter.dispatchEvent({ type: "change" });
+      await flush();
+      await flush();
+      results.steps.push({ name: step.name, trend: getTrendState() });
+    } else if (step.action === "select_trend") {
+      trendSelect.value = step.value;
+      trendSelect.dispatchEvent({ type: "change" });
+      await flush();
+      results.steps.push({
+        name: step.name,
+        trend: getTrendState(),
+        svg: serializeTree(svgHost.childNodes[0] || null),
+      });
+    } else if (step.action === "set_overlay") {
+      overlayToggle.checked = Boolean(step.checked);
+      overlayToggle.dispatchEvent({ type: "change" });
+      await flush();
+      results.steps.push({
+        name: step.name,
+        svg: serializeTree(svgHost.childNodes[0] || null),
+      });
+    } else if (step.action === "click_target") {
+      const btn = targetRail.childNodes[step.index];
+      btn.dispatchEvent({ type: "click" });
+      await flush();
+      await flush();
+      results.steps.push({ name: step.name, trend: getTrendState() });
+    }
+  }
+
+  for (const t of pendingTimers) clearTimeout(t);
+  process.stdout.write(JSON.stringify(results));
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+
+
+def _run_node_frontend(routes: dict[str, Any], steps: list[dict[str, Any]]) -> dict[str, Any]:
+    node_bin = shutil.which("node")
+    if not node_bin:
+        pytest.skip("Node.js not installed; skipping headless DOM/SVG harness")
+    payload = json.dumps(
+        {
+            "indexHtmlPath": str(STATIC_DIR / "index.html"),
+            "appJsPath": str(STATIC_DIR / "app.js"),
+            "routes": routes,
+            "steps": steps,
+        }
+    )
+    proc = subprocess.run(
+        [node_bin, "-e", _NODE_FRONTEND_HARNESS],
+        input=payload,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert proc.returncode == 0, proc.stderr
+    return json.loads(proc.stdout)
+
+
+def test_scatter_trend_selector_defaults_to_baseline_ols_without_auto_option() -> None:
+    """Trend model dropdown must autoselect baseline OLS Linear with no duplicate Auto option."""
+    js_text = (STATIC_DIR / "app.js").read_text(encoding="utf-8")
+    assert "Auto (Best AIC)" not in js_text
+    assert 'trendModel: "ols_linear"' in js_text
+
+    mw = LabBoardMiddleware(":memory:")
+    try:
+        # Target 1: linear dataset (recommended_model == ols_linear).
+        lin_csv = (
+            "x_val,y_val\n"
+            + "".join(f"{i},{2.0 * i + 1.0 + (i % 3) * 0.2:.3f}\n" for i in range(1, 31))
+        ).encode()
+        ds_lin = mw.workspace.add_dataset_bytes(lin_csv, source_name="linear_pair.csv")[0]
+
+        # Target 2: strong 4PL sigmoid (recommended_model == four_param_logistic).
+        sig_lines = ["dose,resp"]
+        for i in range(32):
+            dose = round(0.5 * (1.35**i), 4)
+            resp = round(10.0 + 90.0 / (1.0 + (dose / 50.0) ** 1.6), 4)
+            sig_lines.append(f"{dose},{resp}")
+        ds_sig = mw.workspace.add_dataset_bytes(
+            ("\n".join(sig_lines) + "\n").encode(), source_name="sigmoid_pair.csv"
+        )[0]
+
+        ws_payload = json.loads(mw.dispatch("GET", "/api/workspace", {}).body.decode("utf-8"))
+        vis_lin = json.loads(
+            mw.dispatch(
+                "GET", f"/api/targets/{ds_lin.dataset_id}/visibility?limit=1500", {}
+            ).body.decode("utf-8")
+        )
+        vis_sig = json.loads(
+            mw.dispatch(
+                "GET", f"/api/targets/{ds_sig.dataset_id}/visibility?limit=1500", {}
+            ).body.decode("utf-8")
+        )
+        mod_lin = json.loads(
+            mw.dispatch(
+                "GET", f"/api/targets/{ds_lin.dataset_id}/model?mode=scatter&x=x_val&y=y_val", {}
+            ).body.decode("utf-8")
+        )
+        mod_sig = json.loads(
+            mw.dispatch(
+                "GET", f"/api/targets/{ds_sig.dataset_id}/model?mode=scatter&x=dose&y=resp", {}
+            ).body.decode("utf-8")
+        )
+        assert mod_lin["recommended_model"] == "ols_linear"
+        assert mod_sig["recommended_model"] == "four_param_logistic"
+
+        routes = {
+            "/api/workspace": ws_payload,
+            f"/api/targets/{ds_lin.dataset_id}/visibility": vis_lin,
+            f"/api/targets/{ds_sig.dataset_id}/visibility": vis_sig,
+            f"/api/targets/{ds_lin.dataset_id}/model": mod_lin,
+            f"/api/targets/{ds_sig.dataset_id}/model": mod_sig,
+        }
+        res = _run_node_frontend(
+            routes,
+            [
+                {"action": "snapshot_trend", "name": "initial_linear"},
+                {"action": "select_trend", "name": "manual_quad", "value": "polynomial_quadratic"},
+                {"action": "click_target", "name": "switch_to_sigmoid", "index": 1},
+            ],
+        )
+
+        # 1. On linear target: autoselected on ols_linear, single OLS Linear entry, zero Auto tags.
+        t_lin = res["steps"][0]["trend"]
+        assert t_lin["value"] == "ols_linear"
+        assert t_lin["options"][0]["value"] == "ols_linear"
+        assert t_lin["options"][0]["selected"] is True
+        assert t_lin["options"][0]["label"].startswith("OLS Linear")
+        assert all(opt["value"] != "auto" for opt in t_lin["options"])
+        assert all("Auto" not in opt["label"] for opt in t_lin["options"])
+        assert sum(1 for opt in t_lin["options"] if opt["value"] == "ols_linear") == 1
+
+        # 2. Switching to sigmoid target (where backend recommends 4PL) still resets & defaults
+        #    cleanly to baseline OLS Linear without an Auto option.
+        t_sig = res["steps"][2]["trend"]
+        assert t_sig["value"] == "ols_linear"
+        assert t_sig["options"][0]["value"] == "ols_linear"
+        assert t_sig["options"][0]["selected"] is True
+        assert all(opt["value"] != "auto" for opt in t_sig["options"])
+        assert all("Auto" not in opt["label"] for opt in t_sig["options"])
     finally:
         mw.close()
