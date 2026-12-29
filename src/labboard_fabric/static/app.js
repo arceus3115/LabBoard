@@ -27,7 +27,6 @@
   const MAX_POINTS_PER_GROUP = 60;
 
   const TREND_MODEL_OPTIONS = [
-    { value: "auto", label: "Auto (Best AIC)" },
     { value: "ols_linear", label: "OLS Linear" },
     { value: "theil_sen_robust", label: "Theil–Sen Robust" },
     { value: "polynomial_quadratic", label: "Polynomial (Quadratic)" },
@@ -57,7 +56,7 @@
     showOverlay: true,
     logX: false,
     logY: false,
-    trendModel: "auto",
+    trendModel: "ols_linear",
     errorMode: "ci95",
     showResiduals: false,
     showDensityGrid: false,
@@ -1249,7 +1248,7 @@
 
     state.logX = false;
     state.logY = false;
-    state.trendModel = "auto";
+    state.trendModel = "ols_linear";
     state.showResiduals = false;
     state.showDensityGrid = false;
     state.showDerivative = false;
@@ -1412,16 +1411,8 @@
 
   function refreshTrendModelOptions(modelData = null) {
     if (!el.assocTrendModel) return;
-    const rec = modelData && modelData.recommended_model ? modelData.recommended_model : null;
     const modelsMap = (modelData && modelData.models) || null;
     const opts = TREND_MODEL_OPTIONS.map((opt) => {
-      if (opt.value === "auto") {
-        const recObj = rec && modelsMap && modelsMap[rec] ? modelsMap[rec] : null;
-        return {
-          value: "auto",
-          label: recObj ? `Auto (${recObj.label})` : "Auto (Best AIC)",
-        };
-      }
       if (opt.value === "none") return opt;
       if (modelsMap) {
         const m = modelsMap[opt.value];
@@ -1435,7 +1426,7 @@
       return opt;
     });
     if (!opts.some((o) => o.value === state.trendModel)) {
-      state.trendModel = "auto";
+      state.trendModel = "ols_linear";
     }
     populateSelect(el.assocTrendModel, opts, state.trendModel);
   }
@@ -2046,12 +2037,7 @@
   function resolveSelectedScatterModel(model) {
     if (!model || !model.models) return null;
     if (state.trendModel === "none") return null;
-    if (state.trendModel === "auto") {
-      const rec = model.recommended_model || "ols_linear";
-      const m = model.models[rec] || model.models.ols_linear;
-      return m && m.available !== false ? m : null;
-    }
-    const chosen = model.models[state.trendModel];
+    const chosen = model.models[state.trendModel || "ols_linear"];
     if (chosen && chosen.available !== false) return chosen;
     return null;
   }
