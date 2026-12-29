@@ -1417,6 +1417,12 @@ function serializeTree(node) {
       await flush();
       await flush();
       results.steps.push({ name: step.name, trend: getTrendState() });
+    } else if (step.action === "set_route_and_reload_target") {
+      routes[step.url] = step.payload;
+      const btn = targetRail.childNodes[step.index || 0];
+      btn.dispatchEvent({ type: "click" });
+      await flush();
+      await flush();
     }
   }
 
@@ -1535,5 +1541,242 @@ def test_scatter_trend_selector_defaults_to_baseline_ols_without_auto_option() -
         assert t_sig["options"][0]["selected"] is True
         assert all(opt["value"] != "auto" for opt in t_sig["options"])
         assert all("Auto" not in opt["label"] for opt in t_sig["options"])
+    finally:
+        mw.close()
+
+
+def _extract_ec50_svg_geometry(svg: dict[str, Any]) -> dict[str, Any]:
+    """Extract plotLayer index, EC50 pill rect/text, and red crosshairs/diamond from SVG tree."""
+    children = svg.get("children") or []
+    plot_layer_idx = -1
+    plot_layer = None
+    pill_text_idx = -1
+    pill_rect = None
+    pill_text = None
+
+    for idx, ch in enumerate(children):
+        if ch.get("tag") == "g" and str(ch.get("attrs", {}).get("clip-path", "")).startswith(
+            "url(#scatter-clip-"
+        ):
+            plot_layer_idx = idx
+            plot_layer = ch
+        if ch.get("tag") == "text" and str(ch.get("text", "")).startswith("[EC50 = "):
+            pill_text_idx = idx
+            pill_text = ch
+            if idx > 0 and children[idx - 1].get("tag") == "rect":
+                pill_rect = children[idx - 1]
+
+    red_lines = []
+    red_diamonds = []
+    if plot_layer:
+        for ch in plot_layer.get("children") or []:
+            attrs = ch.get("attrs") or {}
+            if ch.get("tag") == "line" and attrs.get("stroke") == "var(--accent-red)":
+                red_lines.append(
+                    {
+                        "x1": float(attrs["x1"]),
+                        "y1": float(attrs["y1"]),
+                        "x2": float(attrs["x2"]),
+                        "y2": float(attrs["y2"]),
+                    }
+                )
+            elif ch.get("tag") == "polygon" and attrs.get("stroke") == "var(--accent-red)":
+                pts = [
+                    tuple(float(c) for c in pair.split(","))
+                    for pair in str(attrs.get("points", "")).split()
+                    if "," in pair
+                ]
+                cx = sum(p[0] for p in pts) / len(pts)
+                cy = sum(p[1] for p in pts) / len(pts)
+                red_diamonds.append({"cx": cx, "cy": cy})
+
+    rect_box = None
+    if pill_rect:
+        ra = pill_rect.get("attrs") or {}
+        rect_box = {
+            "x": float(ra["x"]),
+            "y": float(ra["y"]),
+            "width": float(ra["width"]),
+            "height": float(ra["height"]),
+            "dash": ra.get("stroke-dasharray"),
+        }
+
+    return {
+        "viewBox": (svg.get("attrs") or {}).get("viewBox"),
+        "plot_layer_idx": plot_layer_idx,
+        "pill_text_idx": pill_text_idx,
+        "pill_text": pill_text.get("text") if pill_text else None,
+        "pill_rect": rect_box,
+        "red_lines": red_lines,
+        "red_diamonds": red_diamonds,
+    }
+
+
+def test_scatter_4pl_ec50_annotation_stays_inside_plot_bounds() -> None:
+    """4PL [EC50] SVG badge must stay inside plot bounds for off-scale, edge, and log_x fits."""
+    mw = LabBoardMiddleware(":memory:")
+    try:
+        # Base synthetic dataset (shape matches scatter mode x/y measures).
+        csv_lines = ["residual_sugar,density"] + [
+            f"{0.6 + i * 2.0:.3f},{0.988 + i * 0.0015:.5f}" for i in range(34)
+        ]
+        ds = mw.workspace.add_dataset_bytes(
+            ("\n".join(csv_lines) + "\n").encode(), source_name="wine_like.csv"
+        )[0]
+        ws_payload = json.loads(mw.dispatch("GET", "/api/workspace", {}).body.decode("utf-8"))
+        vis_payload = json.loads(
+            mw.dispatch(
+                "GET", f"/api/targets/{ds.dataset_id}/visibility?limit=1500", {}
+            ).body.decode("utf-8")
+        )
+        base_model = json.loads(
+            mw.dispatch(
+                "GET",
+                f"/api/targets/{ds.dataset_id}/model?mode=scatter&x=residual_sugar&y=density",
+                {},
+            ).body.decode("utf-8")
+        )
+
+        # Plot area constants in renderScatterModelSvg: W=760, H=398, m={t:30, r:32, b:58, l:78}
+        plot_left, plot_right = 78.0, 728.0
+        plot_top, plot_bottom = 30.0, 340.0
+
+        def _build_4pl_model(
+            *,
+            x_min: float,
+            x_max: float,
+            y_min: float,
+            y_max: float,
+            ec50: float,
+            bottom: float,
+            top: float,
+            log_x: bool = False,
+        ) -> dict[str, Any]:
+            model = json.loads(json.dumps(base_model))
+            model["log_x"] = log_x
+            model["x_min"] = x_min
+            model["x_max"] = x_max
+            model["y_min"] = y_min
+            model["y_max"] = y_max
+            model["points"] = [
+                [x_min, y_min, -1, 1, x_min, y_min],
+                [0.5 * (x_min + x_max), 0.5 * (y_min + y_max), -1, 2, x_min, y_min],
+                [x_max, y_max, -1, 3, x_max, y_max],
+            ]
+            model["models"]["four_param_logistic"] = {
+                "name": "four_param_logistic",
+                "label": "4PL Dose-Response Sigmoid",
+                "available": True,
+                "converged": True,
+                "bottom": bottom,
+                "top": top,
+                "ec50": ec50,
+                "r_squared": 0.7067,
+                "adj_r_squared": 0.7066,
+                "rmse": 0.0016,
+                "aic": -62935.3,
+                "equation": f"4PL EC50={ec50}",
+                "curve": {
+                    "x": [x_min, 0.5 * (x_min + x_max), x_max],
+                    "y_hat": [y_min, 0.5 * (y_min + y_max), y_max],
+                },
+            }
+            return model
+
+        model_url = f"/api/targets/{ds.dataset_id}/model"
+        off_scale_model = _build_4pl_model(
+            x_min=0.6,
+            x_max=65.8,
+            y_min=0.98711,
+            y_max=1.03898,
+            ec50=160.236552,
+            bottom=0.991374,
+            top=1.14272,
+        )
+        in_domain_cases = [
+            # Interior
+            ("interior", 0.0, 100.0, 0.0, 100.0, 50.0, 10.0, 90.0, False),
+            # Near right edge (would overflow right plot border before fix)
+            ("right_edge", 0.0, 100.0, 0.0, 100.0, 96.0, 20.0, 80.0, False),
+            # Near left + top edge (must flip below diamond and stay inside left/top borders)
+            ("left_top_edge", 0.0, 100.0, 0.0, 100.0, 3.0, 95.0, 101.0, False),
+            # Near bottom edge (must clamp above X-axis)
+            ("bottom_edge", 0.0, 100.0, 0.0, 100.0, 45.0, -4.0, 2.0, False),
+            # log_x=True: ec50 is already in log10(x) space (~2.01 in [0.301, 3.699])
+            ("log_x", 0.30103, 3.69897, 10.0, 100.0, 2.00984, 7.662942, 98.496755, True),
+        ]
+
+        steps: list[dict[str, Any]] = [
+            {"action": "select_trend", "name": "off_scale_on", "value": "four_param_logistic"},
+            {"action": "set_overlay", "name": "off_scale_hidden", "checked": False},
+            {"action": "set_overlay", "name": "restore_overlay", "checked": True},
+        ]
+        for label, x_min, x_max, y_min, y_max, ec50, bot, top, is_log_x in in_domain_cases:
+            steps.append(
+                {
+                    "action": "set_route_and_reload_target",
+                    "url": model_url,
+                    "payload": _build_4pl_model(
+                        x_min=x_min,
+                        x_max=x_max,
+                        y_min=y_min,
+                        y_max=y_max,
+                        ec50=ec50,
+                        bottom=bot,
+                        top=top,
+                        log_x=is_log_x,
+                    ),
+                }
+            )
+            steps.append({"action": "select_trend", "name": label, "value": "four_param_logistic"})
+
+        routes = {
+            "/api/workspace": ws_payload,
+            f"/api/targets/{ds.dataset_id}/visibility": vis_payload,
+            model_url: off_scale_model,
+        }
+        res = _run_node_frontend(routes, steps)
+        by_name = {s["name"]: s for s in res["steps"]}
+
+        # 1. Exact winequality-white residual_sugar vs density extrapolated EC50=160.237 case.
+        off_on = _extract_ec50_svg_geometry(by_name["off_scale_on"]["svg"])
+        off_hidden = _extract_ec50_svg_geometry(by_name["off_scale_hidden"]["svg"])
+        assert off_on["viewBox"] == "0 0 760 398"
+        assert off_on["pill_text"] == "[EC50 = 160.237]"
+        assert off_on["pill_text_idx"] > off_on["plot_layer_idx"] >= 0
+        rect = off_on["pill_rect"]
+        assert rect is not None
+        assert rect["x"] >= plot_left
+        assert rect["x"] + rect["width"] <= plot_right
+        assert rect["y"] >= plot_top
+        assert rect["y"] + rect["height"] <= plot_bottom
+        assert rect["dash"] == "3 2"
+        assert off_on["red_lines"] == []
+        assert off_on["red_diamonds"] == []
+        # Unchecking "Show Trend Model & 95% CI" hides the EC50 SVG pill.
+        assert off_hidden["pill_text"] is None
+        assert off_hidden["pill_rect"] is None
+
+        # 2. In-domain interior, right-edge, left-edge, top-edge, bottom-edge, and log_x cases.
+        for label, *_ in in_domain_cases:
+            geom = _extract_ec50_svg_geometry(by_name[label]["svg"])
+            assert geom["pill_text"] is not None, label
+            assert geom["pill_text_idx"] > geom["plot_layer_idx"] >= 0, label
+            rbox = geom["pill_rect"]
+            assert rbox is not None, label
+            assert rbox["dash"] is None, label
+            assert rbox["x"] >= plot_left, (label, rbox)
+            assert rbox["x"] + rbox["width"] <= plot_right, (label, rbox)
+            assert rbox["y"] >= plot_top, (label, rbox)
+            assert rbox["y"] + rbox["height"] <= plot_bottom, (label, rbox)
+            assert len(geom["red_lines"]) == 2, label
+            assert len(geom["red_diamonds"]) == 1, label
+            dm = geom["red_diamonds"][0]
+            assert plot_left <= dm["cx"] <= plot_right, (label, dm)
+            assert plot_top <= dm["cy"] <= plot_bottom, (label, dm)
+            # Pill rect must never cover the diamond target center.
+            covers_x = rbox["x"] <= dm["cx"] <= rbox["x"] + rbox["width"]
+            covers_y = rbox["y"] <= dm["cy"] <= rbox["y"] + rbox["height"]
+            assert not (covers_x and covers_y), (label, rbox, dm)
     finally:
         mw.close()

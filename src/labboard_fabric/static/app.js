@@ -2160,6 +2160,7 @@
 
     // Selected trend model curve + hatched 95% CI / IQR band + 4PL EC50 marker.
     const selected = resolveSelectedScatterModel(model);
+    let ec50Pill = null;
     if (state.showOverlay && selected && selected.curve && Array.isArray(selected.curve.x)) {
       const cx = selected.curve.x;
       const cy = selected.curve.y_hat || [];
@@ -2220,28 +2221,71 @@
         );
       }
 
-      // 4PL EC50 visual target marker.
-      if (selected.name === "four_param_logistic" && selected.converged && selected.ec50 !== null) {
-        const ecX = useLogX ? Math.log10(selected.ec50) : selected.ec50;
+      // 4PL EC50 visual target marker (pill painted after plotLayer so points never obscure it).
+      if (
+        selected.name === "four_param_logistic" &&
+        selected.converged &&
+        selected.ec50 !== null &&
+        selected.ec50 !== undefined
+      ) {
+        const ecX = selected.ec50;
         const midY = 0.5 * (numOr(selected.bottom) + numOr(selected.top));
-        const px = sx(ecX);
-        const py = sy(midY);
-        sLine(plotLayer, px, m.top, px, m.top + plotH, {
-          stroke: "var(--accent-red)",
-          sw: 1.5,
-          dash: "4 3",
-        });
-        sLine(plotLayer, m.left, py, m.left + plotW, py, {
-          stroke: "var(--accent-red)",
-          sw: 1.5,
-          dash: "4 3",
-        });
-        sMarker(plotLayer, "diamond-hollow", px, py, 6, "var(--accent-red)");
-        sPill(svg, Math.min(m.left + plotW - 4, Math.max(m.left + 90, px + 8)), Math.max(m.top + 16, py - 8), `[EC50=${fmtNum(selected.ec50)}]`, "var(--accent-red)", { size: 10 });
+        if (Number.isFinite(ecX) && Number.isFinite(midY)) {
+          const px = sx(ecX);
+          const py = sy(midY);
+          const inPlotX = ecX >= xScale.min && ecX <= xScale.max;
+          const inPlotY = midY >= yScale.min && midY <= yScale.max;
+          const inPlot = inPlotX && inPlotY;
+          if (inPlotX) {
+            sLine(plotLayer, px, m.top, px, m.top + plotH, {
+              stroke: "var(--accent-red)",
+              sw: 1.5,
+              dash: "4 3",
+            });
+          }
+          if (inPlotY) {
+            sLine(plotLayer, m.left, py, m.left + plotW, py, {
+              stroke: "var(--accent-red)",
+              sw: 1.5,
+              dash: "4 3",
+            });
+          }
+          if (inPlot) {
+            sMarker(plotLayer, "diamond-hollow", px, py, 6, "var(--accent-red)");
+          }
+          const pillLabel = `[EC50 = ${fmtNum(selected.ec50)}]`;
+          const pillSize = 10;
+          const pillW = Math.ceil(pillLabel.length * pillSize * 0.62) + 10;
+          const pad = 6;
+          const minPillX = m.left + pad;
+          const maxPillX = Math.max(minPillX, m.left + plotW - pad - pillW);
+          const rawPillX = px + 10 + pillW <= m.left + plotW - pad ? px + 10 : px - 10 - pillW;
+          const pillX = Math.max(minPillX, Math.min(maxPillX, rawPillX));
+
+          // sPill draws rect from (y - 11) to (y + 4) (15px tall).
+          const minPillY = m.top + pad + 11;
+          const maxPillY = Math.max(minPillY, m.top + plotH - pad - 4);
+          const rawPillY = inPlotY && py - 10 < minPillY ? py + 21 : py - 10;
+          const pillY = Math.max(minPillY, Math.min(maxPillY, rawPillY));
+          ec50Pill = {
+            x: pillX,
+            y: pillY,
+            label: pillLabel,
+            size: pillSize,
+            dash: inPlot ? null : "3 2",
+          };
+        }
       }
     }
 
     svg.appendChild(plotLayer);
+
+    if (ec50Pill) {
+      sPill(svg, ec50Pill.x, ec50Pill.y, ec50Pill.label, "var(--accent-red)", {
+        size: ec50Pill.size,
+        dash: ec50Pill.dash,
+      });
+    }
 
     if (hasStrata) {
       drawColoredLegend(
