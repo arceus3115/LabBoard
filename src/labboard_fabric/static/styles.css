@@ -379,7 +379,8 @@ body {
 /* BUTTONS & FORM CONTROLS */
 button,
 input,
-select {
+select,
+textarea {
   font: inherit;
   font-size: max(1rem, 1em);
   color: var(--ink);
@@ -1198,7 +1199,8 @@ tbody th {
   button,
   .file-picker-btn,
   input,
-  select {
+  select,
+  textarea {
     border-color: CanvasText;
   }
 
@@ -1478,4 +1480,104 @@ progress::-moz-progress-bar {
 
 .posthoc-heading {
   margin: 0 0 0.45rem;
+}
+
+/* [00] USER DASHBOARD MODULES */
+.empty-actions {
+  margin-block-start: 1rem;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 0.5rem;
+}
+
+.dashboard-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1.5rem;
+  align-items: start;
+}
+
+@media (max-width: 980px) {
+  .dashboard-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.dashboard-module-card {
+  min-inline-size: 0;
+}
+
+.dashboard-module-head {
+  align-items: safe center;
+}
+
+.module-title-block {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+  min-inline-size: 0;
+  flex: 1 1 220px;
+}
+
+.module-title-block h2 {
+  overflow-wrap: anywhere;
+}
+
+.module-meta-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: safe center;
+  gap: 0.4rem;
+}
+
+.module-actions-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: safe center;
+  gap: 0.4rem;
+}
+
+.module-notes-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  padding-block-start: 0.65rem;
+  border-block-start: 1.5px solid var(--border-subtle);
+}
+
+.module-notes-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.module-notes-head label {
+  font-family: var(--font-mono);
+  font-size: 0.8rem;
+  font-weight: 700;
+}
+
+.module-notes-status {
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  color: var(--ink-muted);
+}
+
+textarea.module-notes-input {
+  field-sizing: content;
+  block-size: auto;
+  inline-size: 100%;
+  min-inline-size: 0;
+  min-block-size: 2.5lh;
+  max-block-size: 8lh;
+  padding: 0.45rem 0.65rem;
+  background: var(--surface);
+  border: 1.5px solid var(--border);
+  font-family: var(--font-sans);
+  font-size: 0.9rem;
+  line-height: 1.4;
+  resize: vertical;
 }

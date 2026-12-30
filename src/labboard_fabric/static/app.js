@@ -86,11 +86,19 @@
     alignPlan: null,
     linkPlan: null,
     linkKeyOverrideActive: false,
+    dashboardModules: [],
+    maxDashboardModules: 4,
+    addingDashboardModule: false,
+    visibilityByTarget: new Map(),
+    modelCache: new Map(),
+    dashboardHydrateSeq: 0,
+    dashboardNoteTimers: new Map(),
   };
 
   const el = {
     statDatasets: document.getElementById("stat-datasets"),
     statViews: document.getElementById("stat-views"),
+    statModules: document.getElementById("stat-modules"),
     statLatency: document.getElementById("stat-latency"),
     btnLoadDemo: document.getElementById("btn-load-demo"),
     btnResetWs: document.getElementById("btn-reset-ws"),
@@ -104,8 +112,17 @@
     targetRail: document.getElementById("target-rail"),
     tabs: Array.from(document.querySelectorAll('[role="tab"]')),
     panels: Array.from(document.querySelectorAll('[role="tabpanel"]')),
+    dashboardSlotBadge: document.getElementById("dashboard-slot-badge"),
+    btnDashboardOpenGraphs: document.getElementById("btn-dashboard-open-graphs"),
+    btnDashboardClear: document.getElementById("btn-dashboard-clear"),
+    dashboardStatusNote: document.getElementById("dashboard-status-note"),
+    dashboardEmpty: document.getElementById("dashboard-empty"),
+    btnDashboardEmptyGo: document.getElementById("btn-dashboard-empty-go"),
+    dashboardGrid: document.getElementById("dashboard-grid"),
     graphsEmpty: document.getElementById("graphs-empty"),
     graphsWorkspace: document.getElementById("graphs-workspace"),
+    assocHeading: document.getElementById("assoc-heading"),
+    btnAddAssocModule: document.getElementById("btn-add-assoc-module"),
     assocTargetBadge: document.getElementById("assoc-target-badge"),
     assocQuickPicks: document.getElementById("assoc-quick-picks"),
     modeGrouped: document.getElementById("mode-grouped"),
@@ -147,6 +164,8 @@
     assocSummaryTable: document.getElementById("assoc-summary-table"),
     assocPosthocWrap: document.getElementById("assoc-posthoc-wrap"),
     assocPosthocTable: document.getElementById("assoc-posthoc-table"),
+    distHeading: document.getElementById("dist-heading"),
+    btnAddDistModule: document.getElementById("btn-add-dist-module"),
     distRoleBadge: document.getElementById("dist-role-badge"),
     distColSelect: document.getElementById("dist-col-select"),
     btnDistHist: document.getElementById("btn-dist-hist"),
@@ -157,6 +176,7 @@
     kpiNull: document.getElementById("kpi-null"),
     distSvgHost: document.getElementById("dist-svg-host"),
     distFigcaption: document.getElementById("dist-figcaption"),
+    distSummaryTable: document.getElementById("dist-summary-table"),
     covSourcesBadge: document.getElementById("cov-sources-badge"),
     completenessList: document.getElementById("completeness-list"),
     crossFileList: document.getElementById("cross-file-list"),
@@ -555,13 +575,23 @@
     if (moveFocus) {
       tabEl.focus();
     }
-    tabEl.scrollIntoView({ block: "nearest", inline: "nearest" });
+    tabEl.scrollIntoView({ block: "nearest", inline: "nearest", container: "nearest" });
+    if (targetPanelId === "panel-dashboard") {
+      hydrateAllDashboardModules();
+    }
     if (targetPanelId === "panel-rows" && state.activeTargetId) {
       loadRawRows();
     }
     if (targetPanelId === "panel-organize") {
       refreshAlignPlan();
       refreshLinkPlan();
+    }
+  }
+
+  function selectTabByPanel(panelId, opts = {}) {
+    const tab = el.tabs.find((t) => t.dataset.panel === panelId);
+    if (tab) {
+      selectTab(tab, opts);
     }
   }
 
@@ -985,6 +1015,9 @@
           ctl.stopCreep();
           ctl.set(100, "Done");
           el.selectedFilesList.textContent = selectionLabel;
+          if (state.dashboardModules.length === 0) {
+            selectTabByPanel("panel-graphs");
+          }
           completion =
             failures.length > 0
               ? `Loaded ${ingested.length} dataset(s); ${failures.length} file group(s) failed. See Logs & Diagnostics.`
@@ -1040,6 +1073,9 @@
           await applyWorkspaceUpdate(data.workspace, data.ingested[0].dataset_id, ctl.signal);
           ctl.stopCreep();
           ctl.set(100, "Done");
+          if (state.dashboardModules.length === 0) {
+            selectTabByPanel("panel-graphs");
+          }
           completion = `Loaded demo study with ${data.ingested.length} datasets.`;
         }
       );
@@ -1073,6 +1109,13 @@
       state.distModelData = null;
       state.alignPlan = null;
       state.linkPlan = null;
+      state.dashboardModules = [];
+      state.visibilityByTarget.clear();
+      state.modelCache.clear();
+      for (const timer of state.dashboardNoteTimers.values()) {
+        window.clearTimeout(timer);
+      }
+      state.dashboardNoteTimers.clear();
       state.seenWarningKeys.clear();
       el.selectedFilesList.textContent = "No file selected";
       logOk("Session cleared.");
@@ -1139,14 +1182,43 @@
 
   async function applyWorkspaceUpdate(workspace, preferredTargetId, signal = null) {
     state.workspace = workspace;
+    state.dashboardModules = Array.isArray(workspace.dashboard_modules)
+      ? workspace.dashboard_modules
+      : [];
+    if (typeof workspace.max_dashboard_modules === "number" && workspace.max_dashboard_modules > 0) {
+      state.maxDashboardModules = workspace.max_dashboard_modules;
+    }
+
+    const validIds = new Set([
+      ...(workspace.datasets || []).map((d) => d.dataset_id),
+      ...(workspace.views || []).map((v) => v.target_id),
+    ]);
+    for (const tid of Array.from(state.visibilityByTarget.keys())) {
+      if (!validIds.has(tid) || tid === preferredTargetId) {
+        state.visibilityByTarget.delete(tid);
+      }
+    }
+    for (const ck of Array.from(state.modelCache.keys())) {
+      let keep = true;
+      if (ck.startsWith("dist::")) {
+        const tid = ck.slice(6).split("::")[0];
+        if (!validIds.has(tid) || tid === preferredTargetId) keep = false;
+      } else {
+        try {
+          const parsed = JSON.parse(ck);
+          if (Array.isArray(parsed) && (!validIds.has(parsed[0]) || parsed[0] === preferredTargetId)) {
+            keep = false;
+          }
+        } catch (err) {
+          keep = false;
+        }
+      }
+      if (!keep) state.modelCache.delete(ck);
+    }
+
     renderTelemetry();
     renderOrganizeBuilders();
     renderCrossFileAssociations();
-
-    const validIds = new Set([
-      ...workspace.datasets.map((d) => d.dataset_id),
-      ...workspace.views.map((v) => v.target_id),
-    ]);
 
     let nextTarget = preferredTargetId;
     if (!nextTarget || !validIds.has(nextTarget)) {
@@ -1174,6 +1246,26 @@
       clearNode(el.rowsTbody);
       el.footerTargetInfo.textContent = "LOCALHOST SESSION";
     }
+    syncDashboardButtons();
+    renderDashboard();
+  }
+
+  function invalidateTargetModelCache(targetId) {
+    if (!targetId) return;
+    for (const ck of Array.from(state.modelCache.keys())) {
+      if (ck.startsWith(`dist::${targetId}::`)) {
+        state.modelCache.delete(ck);
+        continue;
+      }
+      try {
+        const parsed = JSON.parse(ck);
+        if (Array.isArray(parsed) && parsed[0] === targetId) {
+          state.modelCache.delete(ck);
+        }
+      } catch (err) {
+        // Ignore non-JSON keys.
+      }
+    }
   }
 
   async function selectTarget(targetId, signal = null) {
@@ -1183,6 +1275,7 @@
     state.activeModelData = null;
     state.distModelKey = "";
     state.distModelData = null;
+    invalidateTargetModelCache(targetId);
     if (state.modelAbortCtl) {
       state.modelAbortCtl.abort();
       state.modelAbortCtl = null;
@@ -1199,6 +1292,7 @@
         fetchOpts
       );
       normalizeVisibilityPayload(vis);
+      state.visibilityByTarget.set(targetId, vis);
       state.crossLinkOnly = false;
       state.visibility = vis;
       el.graphsEmpty.hidden = true;
@@ -1208,6 +1302,7 @@
       initializeTargetSelectors(vis);
       renderAllVisibilityViews();
       renderSchemaTable(vis.descriptor);
+      syncDashboardButtons();
       const rowsPanel = document.getElementById("panel-rows");
       if (rowsPanel && !rowsPanel.hidden) {
         loadRawRows();
@@ -1796,36 +1891,66 @@
     svg.appendChild(shape);
   }
 
-  function buildModelCacheKey() {
+  let assocRenderTargets = {
+    svgHost: el.assocSvgHost,
+    figcaption: el.assocFigcaption,
+    inferenceStrip: el.assocInferenceStrip,
+    summaryTable: el.assocSummaryTable,
+    posthocWrap: el.assocPosthocWrap,
+    posthocTable: el.assocPosthocTable,
+  };
+  let assocRenderCtx = state;
+
+  function makeAssocModelCacheKey(targetId, mode, xCol, yCol, groupCol, logX, logY) {
     return JSON.stringify([
-      state.activeTargetId || "",
-      state.assocMode || "",
-      state.assocMode === "pca" ? "" : state.assocX || "",
-      state.assocMode === "pca" ? "" : state.assocY || "",
-      state.assocShape || "",
-      state.assocMode === "scatter" ? Boolean(state.logX) : false,
-      state.assocMode === "scatter" ? Boolean(state.logY) : false,
+      targetId || "",
+      mode || "",
+      mode === "pca" ? "" : xCol || "",
+      mode === "pca" ? "" : yCol || "",
+      groupCol || "",
+      mode === "scatter" ? Boolean(logX) : false,
+      mode === "scatter" ? Boolean(logY) : false,
     ]);
   }
 
+  function buildModelCacheKey() {
+    return makeAssocModelCacheKey(
+      state.activeTargetId,
+      state.assocMode,
+      state.assocX,
+      state.assocY,
+      state.assocShape,
+      state.logX,
+      state.logY
+    );
+  }
+
   function getActiveModelIfCurrent() {
-    if (!state.activeModelData) return null;
-    return state.activeModelKey === buildModelCacheKey() ? state.activeModelData : null;
+    const key = buildModelCacheKey();
+    if (state.activeModelData && state.activeModelKey === key) {
+      return state.activeModelData;
+    }
+    if (state.modelCache.has(key)) {
+      const cached = state.modelCache.get(key);
+      state.activeModelKey = key;
+      state.activeModelData = cached;
+      return cached;
+    }
+    return null;
   }
 
   function renderInferenceStrip(items) {
-    if (!el.assocInferenceStrip) return;
-    clearNode(el.assocInferenceStrip);
+    const strip = assocRenderTargets.inferenceStrip;
+    if (!strip) return;
+    clearNode(strip);
     if (!items || items.length === 0) {
-      el.assocInferenceStrip.hidden = true;
+      strip.hidden = true;
       return;
     }
-    el.assocInferenceStrip.hidden = false;
+    strip.hidden = false;
     for (const item of items) {
       if (item.pill) {
-        el.assocInferenceStrip.appendChild(
-          makePill(item.label, item.tone || "blue", Boolean(item.dashed))
-        );
+        strip.appendChild(makePill(item.label, item.tone || "blue", Boolean(item.dashed)));
       } else {
         const span = document.createElement("span");
         span.className = "inference-item";
@@ -1835,19 +1960,21 @@
         val.textContent = item.value;
         span.appendChild(lbl);
         span.appendChild(val);
-        el.assocInferenceStrip.appendChild(span);
+        strip.appendChild(span);
       }
     }
   }
 
   function renderPostHocTable(postHoc) {
-    if (!el.assocPosthocWrap || !el.assocPosthocTable) return;
-    clearNode(el.assocPosthocTable);
+    const wrap = assocRenderTargets.posthocWrap;
+    const table = assocRenderTargets.posthocTable;
+    if (!wrap || !table) return;
+    clearNode(table);
     if (!Array.isArray(postHoc) || postHoc.length === 0) {
-      el.assocPosthocWrap.hidden = true;
+      wrap.hidden = true;
       return;
     }
-    el.assocPosthocWrap.hidden = false;
+    wrap.hidden = false;
     const thead = document.createElement("thead");
     const hr = document.createElement("tr");
     for (const h of [
@@ -1886,8 +2013,8 @@
       }
       tbody.appendChild(tr);
     }
-    el.assocPosthocTable.appendChild(thead);
-    el.assocPosthocTable.appendChild(tbody);
+    table.appendChild(thead);
+    table.appendChild(tbody);
   }
 
   async function fetchAssocModel() {
@@ -1895,7 +2022,15 @@
     const mode = state.assocMode;
     if (mode !== "pca" && (!state.assocX || !state.assocY)) return;
     const cacheKey = buildModelCacheKey();
-    if (state.activeModelKey === cacheKey && state.activeModelData) {
+    if (state.modelCache.has(cacheKey)) {
+      const cached = state.modelCache.get(cacheKey);
+      state.activeModelKey = cacheKey;
+      state.activeModelData = cached;
+      if (mode === "scatter") {
+        refreshTrendModelOptions(cached);
+      }
+      updateViewSwitchButtons();
+      renderAssociationGraph(true);
       return;
     }
 
@@ -1925,6 +2060,7 @@
         `/api/targets/${encodeURIComponent(state.activeTargetId)}/model?${params.toString()}`,
         { signal: ctl.signal }
       );
+      state.modelCache.set(cacheKey, data);
       if (seq !== state.modelReqSeq) return;
       state.activeModelKey = cacheKey;
       state.activeModelData = data;
@@ -1940,18 +2076,91 @@
     }
   }
 
+  function renderAssociationViewInto(targets, ctx) {
+    const prevTargets = assocRenderTargets;
+    const prevCtx = assocRenderCtx;
+    assocRenderTargets = targets;
+    assocRenderCtx = ctx;
+    try {
+      clearNode(targets.svgHost);
+      clearNode(targets.summaryTable);
+      renderInferenceStrip([]);
+      renderPostHocTable([]);
+      if (!ctx.visibility) return;
+
+      const desc = ctx.visibility.descriptor;
+      const rows = ctx.visibility.rows;
+      const attrMap = new Map(allAttributesOf(desc).map((a) => [a.column_name, a]));
+      const xAttr = attrMap.get(ctx.assocX);
+      const yAttr = attrMap.get(ctx.assocY);
+      const model = ctx.model || null;
+
+      if (ctx.assocMode === "pca") {
+        if (model && model.mode === "pca") {
+          renderPcaBiplotSvg(model);
+        } else {
+          const p = document.createElement("p");
+          p.className = "empty-inline";
+          p.textContent = "Computing standardized 2D PCA biplot across numeric measures…";
+          targets.svgHost.appendChild(p);
+          targets.figcaption.textContent = "";
+        }
+        return;
+      }
+
+      if (!xAttr || !yAttr) {
+        const p = document.createElement("p");
+        p.className = "empty-inline";
+        p.textContent = "This target needs at least one plottable attribute pair.";
+        targets.svgHost.appendChild(p);
+        targets.figcaption.textContent = "";
+        return;
+      }
+
+      if (ctx.assocMode === "scatter") {
+        if (model && model.mode === "scatter") {
+          if (ctx.showResiduals) {
+            renderResidualsSvg(model, xAttr, yAttr);
+          } else {
+            renderScatterModelSvg(model, xAttr, yAttr);
+          }
+        } else {
+          renderScatterSvg(rows, xAttr, yAttr, attrMap);
+        }
+      } else if (ctx.assocMode === "temporal") {
+        if (model && model.mode === "temporal") {
+          renderTemporalModelSvg(model, xAttr, yAttr);
+        } else {
+          renderTemporalTrendSvg(rows, xAttr, yAttr, attrMap);
+        }
+      } else if (ctx.assocMode === "categorical") {
+        if (model && model.mode === "categorical") {
+          renderCategoricalModelSvg(model, xAttr, yAttr);
+        } else {
+          renderCategoricalBreakdownSvg(rows, xAttr, yAttr);
+        }
+      } else if (model && model.mode === "grouped") {
+        renderGroupedModelSvg(model, xAttr, yAttr);
+      } else {
+        renderGroupedStripSvg(rows, xAttr, yAttr);
+      }
+    } finally {
+      assocRenderTargets = prevTargets;
+      assocRenderCtx = prevCtx;
+    }
+  }
+
   function renderAssociationGraph(skipFetch = false) {
-    clearNode(el.assocSvgHost);
-    clearNode(el.assocSummaryTable);
-    renderInferenceStrip([]);
-    renderPostHocTable([]);
-    if (!state.visibility) return;
+    if (!state.visibility) {
+      clearNode(el.assocSvgHost);
+      clearNode(el.assocSummaryTable);
+      renderInferenceStrip([]);
+      renderPostHocTable([]);
+      syncDashboardButtons();
+      return;
+    }
 
     const desc = state.visibility.descriptor;
-    const rows = state.visibility.rows;
-    const attrMap = new Map(allAttributesOf(desc).map((a) => [a.column_name, a]));
-    const xAttr = attrMap.get(state.assocX);
-    const yAttr = attrMap.get(state.assocY);
     const model = getActiveModelIfCurrent();
     const scopeNote = model
       ? ` · full-dataset model (${desc.row_count} rows)`
@@ -1961,59 +2170,39 @@
     el.assocTargetBadge.textContent = `${desc.title}${scopeNote}`;
     updateCrossLinkBadge();
     updateViewSwitchButtons();
+    syncDashboardButtons();
 
     if (!skipFetch && !model) {
       fetchAssocModel();
     }
 
-    if (state.assocMode === "pca") {
-      if (model && model.mode === "pca") {
-        renderPcaBiplotSvg(model);
-      } else {
-        const p = document.createElement("p");
-        p.className = "empty-inline";
-        p.textContent = "Computing standardized 2D PCA biplot across numeric measures…";
-        el.assocSvgHost.appendChild(p);
-        el.assocFigcaption.textContent = "";
+    renderAssociationViewInto(
+      {
+        svgHost: el.assocSvgHost,
+        figcaption: el.assocFigcaption,
+        inferenceStrip: el.assocInferenceStrip,
+        summaryTable: el.assocSummaryTable,
+        posthocWrap: el.assocPosthocWrap,
+        posthocTable: el.assocPosthocTable,
+      },
+      {
+        visibility: state.visibility,
+        model,
+        assocMode: state.assocMode,
+        assocX: state.assocX,
+        assocY: state.assocY,
+        assocShape: state.assocShape,
+        trendModel: state.trendModel,
+        errorMode: state.errorMode,
+        showOverlay: state.showOverlay,
+        logX: state.logX,
+        logY: state.logY,
+        showResiduals: state.showResiduals,
+        showDensityGrid: state.showDensityGrid,
+        showDerivative: state.showDerivative,
+        showCatHeatmap: state.showCatHeatmap,
       }
-      return;
-    }
-
-    if (!xAttr || !yAttr) {
-      const p = document.createElement("p");
-      p.className = "empty-inline";
-      p.textContent = "This target needs at least one plottable attribute pair.";
-      el.assocSvgHost.appendChild(p);
-      return;
-    }
-
-    if (state.assocMode === "scatter") {
-      if (model && model.mode === "scatter") {
-        if (state.showResiduals) {
-          renderResidualsSvg(model, xAttr, yAttr);
-        } else {
-          renderScatterModelSvg(model, xAttr, yAttr);
-        }
-      } else {
-        renderScatterSvg(rows, xAttr, yAttr, attrMap);
-      }
-    } else if (state.assocMode === "temporal") {
-      if (model && model.mode === "temporal") {
-        renderTemporalModelSvg(model, xAttr, yAttr);
-      } else {
-        renderTemporalTrendSvg(rows, xAttr, yAttr, attrMap);
-      }
-    } else if (state.assocMode === "categorical") {
-      if (model && model.mode === "categorical") {
-        renderCategoricalModelSvg(model, xAttr, yAttr);
-      } else {
-        renderCategoricalBreakdownSvg(rows, xAttr, yAttr);
-      }
-    } else if (model && model.mode === "grouped") {
-      renderGroupedModelSvg(model, xAttr, yAttr);
-    } else {
-      renderGroupedStripSvg(rows, xAttr, yAttr);
-    }
+    );
   }
 
   function appendHatchBandPattern(defs, id, strokeColor = "var(--accent-blue)") {
@@ -2036,8 +2225,8 @@
 
   function resolveSelectedScatterModel(model) {
     if (!model || !model.models) return null;
-    if (state.trendModel === "none") return null;
-    const chosen = model.models[state.trendModel || "ols_linear"];
+    if (assocRenderCtx.trendModel === "none") return null;
+    const chosen = model.models[assocRenderCtx.trendModel || "ols_linear"];
     if (chosen && chosen.available !== false) return chosen;
     return null;
   }
@@ -2054,8 +2243,8 @@
       const p = document.createElement("p");
       p.className = "empty-inline";
       p.textContent = `No paired finite observations for ${xAttr.original_name} vs ${yAttr.original_name}.`;
-      el.assocSvgHost.appendChild(p);
-      el.assocFigcaption.textContent = "";
+      assocRenderTargets.svgHost.appendChild(p);
+      assocRenderTargets.figcaption.textContent = "";
       return;
     }
 
@@ -2090,7 +2279,7 @@
 
     // Optional 2D Density Grid behind points (when dense N >= 800).
     const plotLayer = svgEl("g", { "clip-path": `url(#${clipId})` });
-    if (state.showDensityGrid && model.density_grid) {
+    if (assocRenderCtx.showDensityGrid && model.density_grid) {
       const dg = model.density_grid;
       const maxC = Math.max(1, dg.max_count);
       for (const [ix, iy, cnt] of dg.cells || []) {
@@ -2161,7 +2350,7 @@
     // Selected trend model curve + hatched 95% CI / IQR band + 4PL EC50 marker.
     const selected = resolveSelectedScatterModel(model);
     let ec50Pill = null;
-    if (state.showOverlay && selected && selected.curve && Array.isArray(selected.curve.x)) {
+    if (assocRenderCtx.showOverlay && selected && selected.curve && Array.isArray(selected.curve.x)) {
       const cx = selected.curve.x;
       const cy = selected.curve.y_hat || [];
       const bandLo = selected.curve.ci95_low || selected.curve.q25_low || null;
@@ -2300,7 +2489,7 @@
       );
     }
 
-    el.assocSvgHost.appendChild(svg);
+    assocRenderTargets.svgHost.appendChild(svg);
 
     // Inference strip badges.
     const badges = [];
@@ -2368,7 +2557,7 @@
     const eqTxt = selected && selected.equation ? ` · ${selected.equation}` : "";
     const nonPosTxt =
       model.n_excluded_nonpositive > 0 ? ` · ${model.n_excluded_nonpositive} <=0 excluded for log` : "";
-    el.assocFigcaption.textContent = `n=${model.n_paired} paired (${model.n_excluded_null} NULL excluded${nonPosTxt})${sampleTxt}${eqTxt}`;
+    assocRenderTargets.figcaption.textContent = `n=${model.n_paired} paired (${model.n_excluded_null} NULL excluded${nonPosTxt})${sampleTxt}${eqTxt}`;
 
     // Multi-model comparison summary table ranked by AIC.
     const modelRows = Object.values(model.models || {}).sort((a, b) => {
@@ -2410,8 +2599,8 @@
         }
         tbody.appendChild(tr);
       }
-      el.assocSummaryTable.appendChild(thead);
-      el.assocSummaryTable.appendChild(tbody);
+      assocRenderTargets.summaryTable.appendChild(thead);
+      assocRenderTargets.summaryTable.appendChild(tbody);
     }
   }
 
@@ -2426,8 +2615,8 @@
       const p = document.createElement("p");
       p.className = "empty-inline";
       p.textContent = "Residual diagnostics are unavailable for this attribute pair.";
-      el.assocSvgHost.appendChild(p);
-      el.assocFigcaption.textContent = "";
+      assocRenderTargets.svgHost.appendChild(p);
+      assocRenderTargets.figcaption.textContent = "";
       return;
     }
 
@@ -2511,7 +2700,7 @@
         color
       );
     }
-    el.assocSvgHost.appendChild(svg);
+    assocRenderTargets.svgHost.appendChild(svg);
 
     const badges = [
       { label: "Residual SD", value: fmtNum(diag.residual_sd) },
@@ -2522,8 +2711,8 @@
       badges.push({ pill: true, label: "▲ [HETEROSCEDASTIC]", tone: "yellow", dashed: true });
     }
     renderInferenceStrip(badges);
-    el.assocFigcaption.textContent = `Residuals vs. Fitted (${pts.length} plotted points). Solid blue spine = 0; dashed rails = ±2 SD; red triangles = |std residual| > 3.`;
-    renderKeyValueSummaryTable(el.assocSummaryTable, [
+    assocRenderTargets.figcaption.textContent = `Residuals vs. Fitted (${pts.length} plotted points). Solid blue spine = 0; dashed rails = ±2 SD; red triangles = |std residual| > 3.`;
+    renderKeyValueSummaryTable(assocRenderTargets.summaryTable, [
       ["Residual SD", fmtNum(diag.residual_sd)],
       ["Breusch–Pagan p", fmtP(diag.breusch_pagan_p)],
       ["Heteroscedasticity Flag (p < 0.01)", diag.heteroscedastic_warning ? "YES" : "No"],
@@ -2537,8 +2726,8 @@
       const p = document.createElement("p");
       p.className = "empty-inline";
       p.textContent = `No valid numeric values for ${measureAttr.original_name} grouped by ${groupAttr.original_name}.`;
-      el.assocSvgHost.appendChild(p);
-      el.assocFigcaption.textContent = "";
+      assocRenderTargets.svgHost.appendChild(p);
+      assocRenderTargets.figcaption.textContent = "";
       return;
     }
 
@@ -2591,11 +2780,11 @@
     }
 
     const jitterWidth = Math.min(22, laneW * 0.24);
-    const pointShift = state.showOverlay ? -Math.min(13, laneW * 0.14) : 0;
+    const pointShift = assocRenderCtx.showOverlay ? -Math.min(13, laneW * 0.14) : 0;
     const overlayShift = Math.min(14, laneW * 0.16);
     const maxLabelLen = groups.length >= 8 ? 9 : 14;
     const stripMap = model.strip_points || {};
-    const errMode = state.errorMode || "ci95";
+    const errMode = assocRenderCtx.errorMode || "ci95";
 
     groups.forEach((grp, gIdx) => {
       const gName = grp.group;
@@ -2641,7 +2830,7 @@
         );
       });
 
-      if (!state.showOverlay) return;
+      if (!assocRenderCtx.showOverlay) return;
       const sxPos = laneCenter + overlayShift;
 
       if (errMode === "violin_box") {
@@ -2711,7 +2900,7 @@
       }
     });
 
-    el.assocSvgHost.appendChild(svg);
+    assocRenderTargets.svgHost.appendChild(svg);
 
     // Inference strip from hypothesis tests & assumptions.
     const tests = model.tests || {};
@@ -2781,7 +2970,7 @@
 
     const errDesc =
       ERROR_MODE_OPTIONS.find((o) => o.value === errMode)?.label || "Mean ± 95% CI";
-    el.assocFigcaption.textContent = `${model.n_valid} valid observations (${model.n_excluded_null} NULL excluded) · ${groups.length} groups · Overlay: ${errDesc}. ${assum.design_note || ""}`;
+    assocRenderTargets.figcaption.textContent = `${model.n_valid} valid observations (${model.n_excluded_null} NULL excluded) · ${groups.length} groups · Overlay: ${errDesc}. ${assum.design_note || ""}`;
 
     // Summary table.
     const thead = document.createElement("thead");
@@ -2818,14 +3007,14 @@
       }
       tbody.appendChild(tr);
     }
-    el.assocSummaryTable.appendChild(thead);
-    el.assocSummaryTable.appendChild(tbody);
+    assocRenderTargets.summaryTable.appendChild(thead);
+    assocRenderTargets.summaryTable.appendChild(tbody);
     renderPostHocTable(model.post_hoc || []);
   }
 
   function renderTemporalModelSvg(model, timeAttr, measureAttr) {
     const seriesList = model.series || [];
-    const derivMode = Boolean(state.showDerivative);
+    const derivMode = Boolean(assocRenderCtx.showDerivative);
 
     const allX = [];
     const allY = [];
@@ -2839,7 +3028,7 @@
         } else {
           allX.push(p.x);
           allY.push(p.mean);
-          if (state.showOverlay && p.ci95_low !== null && p.ci95_high !== null) {
+          if (assocRenderCtx.showOverlay && p.ci95_low !== null && p.ci95_high !== null) {
             allY.push(p.ci95_low, p.ci95_high);
           }
         }
@@ -2850,8 +3039,8 @@
       const p = document.createElement("p");
       p.className = "empty-inline";
       p.textContent = `Need at least 2 ordered timepoints for ${timeAttr.original_name} vs ${measureAttr.original_name}.`;
-      el.assocSvgHost.appendChild(p);
-      el.assocFigcaption.textContent = "";
+      assocRenderTargets.svgHost.appendChild(p);
+      assocRenderTargets.figcaption.textContent = "";
       return;
     }
 
@@ -2936,7 +3125,7 @@
       const kind = seriesKind(sIdx);
       const dash = LINE_DASHES[sIdx % LINE_DASHES.length];
 
-      if (!derivMode && state.showOverlay) {
+      if (!derivMode && assocRenderCtx.showOverlay) {
         const topPts = [];
         const botPts = [];
         for (const p of s.points || []) {
@@ -3012,7 +3201,7 @@
       );
     }
 
-    el.assocSvgHost.appendChild(svg);
+    assocRenderTargets.svgHost.appendChild(svg);
 
     const badges = seriesList.slice(0, 4).map((s) => ({
       label: seriesList.length > 1 ? `${s.name} ρ` : "Spearman Trend ρ",
@@ -3022,7 +3211,7 @@
           : "--",
     }));
     renderInferenceStrip(badges);
-    el.assocFigcaption.textContent = `${model.n_valid} observations across ${orderedTicks.length} ordered timepoints (${model.n_excluded_null} NULL excluded)${derivMode ? " · First-difference velocity Δy/Δt" : " · Hatched bands show 95% CI of mean"}.`;
+    assocRenderTargets.figcaption.textContent = `${model.n_valid} observations across ${orderedTicks.length} ordered timepoints (${model.n_excluded_null} NULL excluded)${derivMode ? " · First-difference velocity Δy/Δt" : " · Hatched bands show 95% CI of mean"}.`;
 
     const thead = document.createElement("thead");
     const hr = document.createElement("tr");
@@ -3070,8 +3259,8 @@
         tbody.appendChild(tr);
       }
     }
-    el.assocSummaryTable.appendChild(thead);
-    el.assocSummaryTable.appendChild(tbody);
+    assocRenderTargets.summaryTable.appendChild(thead);
+    assocRenderTargets.summaryTable.appendChild(tbody);
   }
 
   function renderCategoricalModelSvg(model, rowAttr, colAttr) {
@@ -3090,8 +3279,8 @@
     }
     renderInferenceStrip(badges);
 
-    if (!state.showCatHeatmap) {
-      renderCategoricalBreakdownSvg(state.visibility.rows, rowAttr, colAttr);
+    if (!assocRenderCtx.showCatHeatmap) {
+      renderCategoricalBreakdownSvg(assocRenderCtx.visibility.rows, rowAttr, colAttr);
       return;
     }
 
@@ -3101,8 +3290,8 @@
       const p = document.createElement("p");
       p.className = "empty-inline";
       p.textContent = `No paired categorical observations for ${rowAttr.original_name} × ${colAttr.original_name}.`;
-      el.assocSvgHost.appendChild(p);
-      el.assocFigcaption.textContent = "";
+      assocRenderTargets.svgHost.appendChild(p);
+      assocRenderTargets.figcaption.textContent = "";
       return;
     }
 
@@ -3195,8 +3384,8 @@
       });
     });
 
-    el.assocSvgHost.appendChild(svg);
-    el.assocFigcaption.textContent = `${model.n_valid} paired observations (${model.n_excluded_null} NULL excluded) · Standardized Pearson residuals: solid blue border z ≥ +2.0, dashed red border z ≤ −2.0.`;
+    assocRenderTargets.svgHost.appendChild(svg);
+    assocRenderTargets.figcaption.textContent = `${model.n_valid} paired observations (${model.n_excluded_null} NULL excluded) · Standardized Pearson residuals: solid blue border z ≥ +2.0, dashed red border z ≤ −2.0.`;
 
     const thead = document.createElement("thead");
     const hr = document.createElement("tr");
@@ -3228,8 +3417,8 @@
       tr.appendChild(tdTot);
       tbody.appendChild(tr);
     }
-    el.assocSummaryTable.appendChild(thead);
-    el.assocSummaryTable.appendChild(tbody);
+    assocRenderTargets.summaryTable.appendChild(thead);
+    assocRenderTargets.summaryTable.appendChild(tbody);
   }
 
   function renderPcaBiplotSvg(model) {
@@ -3237,8 +3426,8 @@
       const p = document.createElement("p");
       p.className = "empty-inline";
       p.textContent = model.reason || "PCA biplot requires at least 3 numeric measures and 4 complete rows.";
-      el.assocSvgHost.appendChild(p);
-      el.assocFigcaption.textContent = "";
+      assocRenderTargets.svgHost.appendChild(p);
+      assocRenderTargets.figcaption.textContent = "";
       return;
     }
 
@@ -3319,7 +3508,7 @@
     }
 
     // Scaled loading vectors (top 8 attributes by magnitude).
-    if (state.showOverlay && loadings.length > 0) {
+    if (assocRenderCtx.showOverlay && loadings.length > 0) {
       const maxMag = Math.max(...loadings.map((l) => numOr(l.magnitude, 0)), 1e-6);
       const scaleX = (maxAbsX * 0.78) / maxMag;
       const scaleY = (maxAbsY * 0.78) / maxMag;
@@ -3352,7 +3541,7 @@
       );
     }
 
-    el.assocSvgHost.appendChild(svg);
+    assocRenderTargets.svgHost.appendChild(svg);
 
     renderInferenceStrip([
       { label: "Complete Cases", value: `${model.n_complete} / ${model.total_rows}` },
@@ -3361,7 +3550,7 @@
       { label: "PC2", value: `${pc2Pct}%` },
       { label: "2D Cumulative", value: `${cumPct}%` },
     ]);
-    el.assocFigcaption.textContent = `Standardized SVD PCA biplot on ${model.n_complete} complete-case rows (${model.n_excluded} rows with missing values excluded). Blue vectors show top attribute loadings.`;
+    assocRenderTargets.figcaption.textContent = `Standardized SVD PCA biplot on ${model.n_complete} complete-case rows (${model.n_excluded} rows with missing values excluded). Blue vectors show top attribute loadings.`;
 
     const thead = document.createElement("thead");
     const hr = document.createElement("tr");
@@ -3391,8 +3580,8 @@
       }
       tbody.appendChild(tr);
     }
-    el.assocSummaryTable.appendChild(thead);
-    el.assocSummaryTable.appendChild(tbody);
+    assocRenderTargets.summaryTable.appendChild(thead);
+    assocRenderTargets.summaryTable.appendChild(tbody);
   }
 
   function renderScatterSvg(rows, xAttr, yAttr, attrMap) {
@@ -3402,9 +3591,9 @@
     const plotW = W - m.left - m.right;
     const plotH = H - m.top - m.bottom;
 
-    const useLogX = state.logX;
-    const useLogY = state.logY;
-    const shapeAttr = state.assocShape ? attrMap.get(state.assocShape) : null;
+    const useLogX = Boolean(assocRenderCtx.logX);
+    const useLogY = Boolean(assocRenderCtx.logY);
+    const shapeAttr = assocRenderCtx.assocShape ? attrMap.get(assocRenderCtx.assocShape) : null;
     const shapeOrder = [];
     const points = [];
     let excludedNull = 0;
@@ -3440,8 +3629,8 @@
       const p = document.createElement("p");
       p.className = "empty-inline";
       p.textContent = `No paired finite observations for ${xAttr.original_name} vs ${yAttr.original_name}.`;
-      el.assocSvgHost.appendChild(p);
-      el.assocFigcaption.textContent = "";
+      assocRenderTargets.svgHost.appendChild(p);
+      assocRenderTargets.figcaption.textContent = "";
       return;
     }
 
@@ -3452,17 +3641,11 @@
     const sx = (v) => m.left + ((v - xScale.min) / (xScale.max - xScale.min)) * plotW;
     const sy = (v) => m.top + plotH - ((v - yScale.min) / (yScale.max - yScale.min)) * plotH;
 
-    const svg = svgEl("svg", {
-      viewBox: `0 0 ${W} ${H}`,
-      role: "img",
-      "aria-labelledby": "assoc-svg-title",
-    });
-    svg.appendChild(
-      svgEl(
-        "title",
-        { id: "assoc-svg-title" },
-        `Scatter plot of ${formatAttrLabel(yAttr)} versus ${formatAttrLabel(xAttr)} (${points.length} plotted points)`
-      )
+    const svg = makeChartSvg(
+      W,
+      H,
+      "assoc-svg-title",
+      `Scatter plot of ${formatAttrLabel(yAttr)} versus ${formatAttrLabel(xAttr)} (${points.length} plotted points)`
     );
 
     // L-shaped axes only.
@@ -3577,7 +3760,7 @@
     // Prefer exact full-dataset backend stats when in linear mode; compute in transformed space when log-scaled.
     const serverMatch =
       !useLogX && !useLogY
-        ? (state.visibility.numeric_associations || []).find(
+        ? (assocRenderCtx.visibility.numeric_associations || []).find(
             (n) =>
               (n.x_col === xAttr.column_name && n.y_col === yAttr.column_name) ||
               (n.x_col === yAttr.column_name && n.y_col === xAttr.column_name)
@@ -3616,7 +3799,7 @@
     const nPairedDisplay = serverMatch ? serverMatch.n_paired : points.length;
     const nExcludedDisplay = serverMatch ? serverMatch.n_excluded_null : excludedNull;
 
-    if (fitOk && state.showOverlay && slope !== null && intercept !== null) {
+    if (fitOk && assocRenderCtx.showOverlay && slope !== null && intercept !== null) {
       const x1 = Math.min(...xs);
       const x2 = Math.max(...xs);
       svg.appendChild(
@@ -3668,7 +3851,7 @@
       );
     }
 
-    el.assocSvgHost.appendChild(svg);
+    assocRenderTargets.svgHost.appendChild(svg);
 
     const logNote = excludedNonPos > 0 ? ` · ${excludedNonPos} <=0 excluded for log` : "";
     const rhoStr =
@@ -3676,7 +3859,7 @@
     const statsSummary = fitOk
       ? `n=${nPairedDisplay} paired (${nExcludedDisplay} NULL excluded${logNote}) · Pearson r=${pearsonR.toFixed(3)}${rhoStr} · OLS slope=${fmtNum(slope)}`
       : `n=${nPairedDisplay} paired (${nExcludedDisplay} NULL excluded${logNote}) · Linear fit withheld (constant axis or n < 3)`;
-    el.assocFigcaption.textContent = statsSummary;
+    assocRenderTargets.figcaption.textContent = statsSummary;
 
     const tablePairs = [
       ["X Attribute", xAxisTitle],
@@ -3691,7 +3874,7 @@
     if (excludedNonPos > 0) {
       tablePairs.push(["Excluded <= 0 (Log Scale)", String(excludedNonPos)]);
     }
-    renderKeyValueSummaryTable(el.assocSummaryTable, tablePairs);
+    renderKeyValueSummaryTable(assocRenderTargets.summaryTable, tablePairs);
   }
 
   function renderGroupedStripSvg(rows, groupAttr, measureAttr) {
@@ -3701,7 +3884,7 @@
     const plotW = W - m.left - m.right;
     const plotH = H - m.top - m.bottom;
 
-    const serverMatch = (state.visibility.grouped_associations || []).find(
+    const serverMatch = (assocRenderCtx.visibility.grouped_associations || []).find(
       (g) => g.group_col === groupAttr.column_name && g.measure_col === measureAttr.column_name
     );
 
@@ -3780,8 +3963,8 @@
       const p = document.createElement("p");
       p.className = "empty-inline";
       p.textContent = `No valid numeric values for ${measureAttr.original_name} grouped by ${groupAttr.original_name}.`;
-      el.assocSvgHost.appendChild(p);
-      el.assocFigcaption.textContent = "";
+      assocRenderTargets.svgHost.appendChild(p);
+      assocRenderTargets.figcaption.textContent = "";
       return;
     }
 
@@ -3791,17 +3974,11 @@
     const sy = (v) => m.top + plotH - ((v - yScale.min) / (yScale.max - yScale.min)) * plotH;
     const laneW = plotW / summaryRows.length;
 
-    const svg = svgEl("svg", {
-      viewBox: `0 0 ${W} ${H}`,
-      role: "img",
-      "aria-labelledby": "assoc-svg-title",
-    });
-    svg.appendChild(
-      svgEl(
-        "title",
-        { id: "assoc-svg-title" },
-        `Grouped distribution of ${formatAttrLabel(measureAttr)} across ${groupAttr.original_name} (${nValidTotal} observations)`
-      )
+    const svg = makeChartSvg(
+      W,
+      H,
+      "assoc-svg-title",
+      `Grouped distribution of ${formatAttrLabel(measureAttr)} across ${groupAttr.original_name} (${nValidTotal} observations)`
     );
 
     svg.appendChild(
@@ -3900,7 +4077,7 @@
     }
 
     const jitterWidth = Math.min(24, laneW * 0.28);
-    const pointCenterShift = state.showOverlay ? -Math.min(12, laneW * 0.14) : 0;
+    const pointCenterShift = assocRenderCtx.showOverlay ? -Math.min(12, laneW * 0.14) : 0;
     const summaryCenterShift = Math.min(14, laneW * 0.16);
     const maxLabelLen = summaryRows.length >= 8 ? 9 : 14;
 
@@ -3970,7 +4147,7 @@
         appendShapeMarker(svg, seriesKind(gIdx), px, py, 3.4, info, null, seriesColor(gIdx));
       }
 
-      if (state.showOverlay) {
+      if (assocRenderCtx.showOverlay) {
         const sxPos = laneCenter + summaryCenterShift;
         const yMean = sy(rowSummary.mean);
         const yHi = sy(Math.min(yScale.max, rowSummary.mean + rowSummary.sd));
@@ -4021,13 +4198,13 @@
       }
     });
 
-    el.assocSvgHost.appendChild(svg);
+    assocRenderTargets.svgHost.appendChild(svg);
 
     const groupScope = groupsTruncated
       ? `Showing top ${summaryRows.length} of ${totalGroups} groups by count`
       : `${summaryRows.length} groups`;
     const etaNote = etaSquared !== null ? ` · η²=${etaSquared.toFixed(3)}` : "";
-    el.assocFigcaption.textContent = `${nValidTotal} valid observations (${nExcludedTotal} NULL excluded) · ${groupScope}${etaNote}. Group markers pair color with shape (● □ △ ◇ + ×); Mean ± 1 SD is drawn in blue beside the points.`;
+    assocRenderTargets.figcaption.textContent = `${nValidTotal} valid observations (${nExcludedTotal} NULL excluded) · ${groupScope}${etaNote}. Group markers pair color with shape (● □ △ ◇ + ×); Mean ± 1 SD is drawn in blue beside the points.`;
 
     const thead = document.createElement("thead");
     const hr = document.createElement("tr");
@@ -4061,8 +4238,8 @@
       }
       tbody.appendChild(tr);
     }
-    el.assocSummaryTable.appendChild(thead);
-    el.assocSummaryTable.appendChild(tbody);
+    assocRenderTargets.summaryTable.appendChild(thead);
+    assocRenderTargets.summaryTable.appendChild(tbody);
   }
 
   // TEMPORAL / TREND SVG MODE
@@ -4087,10 +4264,10 @@
     const plotW = W - m.left - m.right;
     const plotH = H - m.top - m.bottom;
 
-    const groupAttr = state.assocShape ? attrMap.get(state.assocShape) : null;
+    const groupAttr = assocRenderCtx.assocShape ? attrMap.get(assocRenderCtx.assocShape) : null;
     const serverMatch =
       !groupAttr
-        ? (state.visibility.temporal_associations || []).find(
+        ? (assocRenderCtx.visibility.temporal_associations || []).find(
             (t) => t.time_col === timeAttr.column_name && t.measure_col === measureAttr.column_name
           )
         : null;
@@ -4168,14 +4345,14 @@
       const p = document.createElement("p");
       p.className = "empty-inline";
       p.textContent = `Need at least 2 ordered timepoints for ${timeAttr.original_name} vs ${measureAttr.original_name}.`;
-      el.assocSvgHost.appendChild(p);
-      el.assocFigcaption.textContent = "";
+      assocRenderTargets.svgHost.appendChild(p);
+      assocRenderTargets.figcaption.textContent = "";
       return;
     }
 
     // Collect observation points if overlay checked (for overall mode).
     const obsPoints = [];
-    if (state.showOverlay && !groupAttr) {
+    if (assocRenderCtx.showOverlay && !groupAttr) {
       for (const row of rows) {
         const pt = parseTemporalKey(row[timeAttr.column_name], timeAttr.logical_type);
         const yRaw = row[measureAttr.column_name];
@@ -4192,17 +4369,11 @@
       maxX === minX ? m.left + plotW / 2 : m.left + ((v - minX) / (maxX - minX)) * plotW;
     const sy = (v) => m.top + plotH - ((v - yScale.min) / (yScale.max - yScale.min)) * plotH;
 
-    const svg = svgEl("svg", {
-      viewBox: `0 0 ${W} ${H}`,
-      role: "img",
-      "aria-labelledby": "assoc-svg-title",
-    });
-    svg.appendChild(
-      svgEl(
-        "title",
-        { id: "assoc-svg-title" },
-        `Temporal trend of ${formatAttrLabel(measureAttr)} over ${timeAttr.original_name}`
-      )
+    const svg = makeChartSvg(
+      W,
+      H,
+      "assoc-svg-title",
+      `Temporal trend of ${formatAttrLabel(measureAttr)} over ${timeAttr.original_name}`
     );
 
     // Axes.
@@ -4379,11 +4550,11 @@
       );
     }
 
-    el.assocSvgHost.appendChild(svg);
+    assocRenderTargets.svgHost.appendChild(svg);
 
     const rhoNote =
       trendRho !== null && trendRho !== undefined ? ` · Spearman trend ρ=${trendRho.toFixed(3)}` : "";
-    el.assocFigcaption.textContent = `${nValid} valid observations across ${orderedTicks.length} ordered timepoints (${nExcluded} NULL excluded)${rhoNote}.`;
+    assocRenderTargets.figcaption.textContent = `${nValid} valid observations across ${orderedTicks.length} ordered timepoints (${nExcluded} NULL excluded)${rhoNote}.`;
 
     // Accessible timepoint summary table.
     const thead = document.createElement("thead");
@@ -4430,13 +4601,13 @@
         tbody.appendChild(tr);
       }
     }
-    el.assocSummaryTable.appendChild(thead);
-    el.assocSummaryTable.appendChild(tbody);
+    assocRenderTargets.summaryTable.appendChild(thead);
+    assocRenderTargets.summaryTable.appendChild(tbody);
   }
 
   // CATEGORICAL x CATEGORICAL BREAKDOWN SVG MODE (Pure Monochrome Hatch Patterns)
   function renderCategoricalBreakdownSvg(rows, rowAttr, colAttr) {
-    const serverMatch = (state.visibility.categorical_associations || []).find(
+    const serverMatch = (assocRenderCtx.visibility.categorical_associations || []).find(
       (c) => c.row_col === rowAttr.column_name && c.col_col === colAttr.column_name
     );
 
@@ -4503,8 +4674,8 @@
       const p = document.createElement("p");
       p.className = "empty-inline";
       p.textContent = `No paired categorical observations for ${rowAttr.original_name} × ${colAttr.original_name}.`;
-      el.assocSvgHost.appendChild(p);
-      el.assocFigcaption.textContent = "";
+      assocRenderTargets.svgHost.appendChild(p);
+      assocRenderTargets.figcaption.textContent = "";
       return;
     }
 
@@ -4516,23 +4687,21 @@
     const plotW = W - labelW - rightPad;
     const H = Math.max(180, topPad + matrix.length * rowH + 28);
 
-    const svg = svgEl("svg", {
-      viewBox: `0 0 ${W} ${H}`,
-      role: "img",
-      "aria-labelledby": "assoc-svg-title",
-    });
-    svg.appendChild(
-      svgEl(
-        "title",
-        { id: "assoc-svg-title" },
-        `Categorical breakdown of ${rowAttr.original_name} by ${colAttr.original_name}`
-      )
+    const svg = makeChartSvg(
+      W,
+      H,
+      "assoc-svg-title",
+      `Categorical breakdown of ${rowAttr.original_name} by ${colAttr.original_name}`
     );
 
-    // Pure monochrome SVG fill patterns for stacked segments.
+    // Pure monochrome SVG fill patterns for stacked segments (unique IDs per chart instance).
+    const patDiagId = nextSvgId("pat-diag");
+    const patDotsId = nextSvgId("pat-dots");
+    const patCrossId = nextSvgId("pat-cross");
+    const patHorizId = nextSvgId("pat-horiz");
     const defs = svgEl("defs");
     const pDiag = svgEl("pattern", {
-      id: "pat-diag",
+      id: patDiagId,
       width: 8,
       height: 8,
       patternUnits: "userSpaceOnUse",
@@ -4544,7 +4713,7 @@
     defs.appendChild(pDiag);
 
     const pDots = svgEl("pattern", {
-      id: "pat-dots",
+      id: patDotsId,
       width: 6,
       height: 6,
       patternUnits: "userSpaceOnUse",
@@ -4554,7 +4723,7 @@
     defs.appendChild(pDots);
 
     const pCross = svgEl("pattern", {
-      id: "pat-cross",
+      id: patCrossId,
       width: 8,
       height: 8,
       patternUnits: "userSpaceOnUse",
@@ -4566,7 +4735,7 @@
     defs.appendChild(pCross);
 
     const pHoriz = svgEl("pattern", {
-      id: "pat-horiz",
+      id: patHorizId,
       width: 6,
       height: 6,
       patternUnits: "userSpaceOnUse",
@@ -4578,11 +4747,11 @@
 
     const fills = [
       "var(--ink)",
-      "url(#pat-diag)",
+      `url(#${patDiagId})`,
       "var(--surface)",
-      "url(#pat-dots)",
-      "url(#pat-cross)",
-      "url(#pat-horiz)",
+      `url(#${patDotsId})`,
+      `url(#${patCrossId})`,
+      `url(#${patHorizId})`,
     ];
 
     // Legend bar across top.
@@ -4675,14 +4844,14 @@
       );
     });
 
-    el.assocSvgHost.appendChild(svg);
+    assocRenderTargets.svgHost.appendChild(svg);
 
     const vNote = cramersV !== null ? ` · Cramér's V=${cramersV.toFixed(3)}` : "";
     const truncNote =
       rowsTrunc || colsTrunc
         ? ` · Showing top ${matrix.length}/${totalRowGroups} rows × ${colKeys.length}/${totalColGroups} cols`
         : "";
-    el.assocFigcaption.textContent = `${nValid} paired observations (${nExcluded} NULL excluded)${vNote}${truncNote}.`;
+    assocRenderTargets.figcaption.textContent = `${nValid} paired observations (${nExcluded} NULL excluded)${vNote}${truncNote}.`;
 
     // Contingency table alternative.
     const thead = document.createElement("thead");
@@ -4713,8 +4882,8 @@
       tr.appendChild(tdTot);
       tbody.appendChild(tr);
     }
-    el.assocSummaryTable.appendChild(thead);
-    el.assocSummaryTable.appendChild(tbody);
+    assocRenderTargets.summaryTable.appendChild(thead);
+    assocRenderTargets.summaryTable.appendChild(tbody);
   }
 
   function renderKeyValueSummaryTable(tableEl, pairs) {
@@ -4745,19 +4914,46 @@
   }
 
   // GRAPH B: ATTRIBUTE DISTRIBUTION & ZERO/NULL INTEGRITY
+  let distRenderTargets = {
+    roleBadge: el.distRoleBadge,
+    kpiTotal: el.kpiTotal,
+    kpiValid: el.kpiValid,
+    kpiZero: el.kpiZero,
+    kpiNull: el.kpiNull,
+    svgHost: el.distSvgHost,
+    figcaption: el.distFigcaption,
+    summaryTable: el.distSummaryTable,
+  };
+
+  function makeDistModelCacheKey(targetId, colName) {
+    return `dist::${targetId || ""}::${colName || ""}`;
+  }
+
   function buildDistCacheKey(colName) {
-    return `${state.activeTargetId || ""}::${colName || ""}`;
+    return makeDistModelCacheKey(state.activeTargetId, colName);
   }
 
   function getDistModelIfCurrent(colName) {
-    if (!state.distModelData) return null;
-    return state.distModelKey === buildDistCacheKey(colName) ? state.distModelData : null;
+    const key = buildDistCacheKey(colName);
+    if (state.distModelData && state.distModelKey === key) return state.distModelData;
+    if (state.modelCache.has(key)) {
+      const cached = state.modelCache.get(key);
+      state.distModelKey = key;
+      state.distModelData = cached;
+      return cached;
+    }
+    return null;
   }
 
   async function fetchDistModel(colName) {
     if (!state.activeTargetId || !colName) return;
     const key = buildDistCacheKey(colName);
-    if (state.distModelKey === key && state.distModelData) return;
+    if (state.modelCache.has(key)) {
+      state.distModelKey = key;
+      state.distModelData = state.modelCache.get(key);
+      renderDistributionCard(true);
+      return;
+    }
 
     if (state.distAbortCtl) {
       state.distAbortCtl.abort();
@@ -4771,6 +4967,7 @@
         `/api/targets/${encodeURIComponent(state.activeTargetId)}/model?mode=distribution&x=${encodeURIComponent(colName)}`,
         { signal: ctl.signal }
       );
+      state.modelCache.set(key, data);
       if (seq !== state.distReqSeq) return;
       state.distModelKey = key;
       state.distModelData = data;
@@ -4798,12 +4995,153 @@
     return parts.length > 0 ? ` · ${parts.join(", ")}` : "";
   }
 
+  function renderDistributionSummaryTable(tableEl, attr, serverHist, summary, distModel, distMode) {
+    if (!tableEl || !attr) return;
+    clearNode(tableEl);
+    const pairs = [
+      ["Attribute", formatAttrLabel(attr)],
+      ["Role / Type", `[${attr.role.toUpperCase()}] ${attr.sqlite_type} / ${attr.logical_type}`],
+      ["Total Rows", String(attr.n_total)],
+      ["Valid Non-Null", String(attr.n_non_null)],
+      ["Explicit Zero (=0)", String(attr.n_zero)],
+      ["Missing (NULL)", String(attr.n_null)],
+      ["Distinct Non-Null", String(attr.n_distinct)],
+    ];
+    const nCensored = attr.n_censored || (serverHist && serverHist.n_censored) || 0;
+    if (nCensored > 0) {
+      pairs.push(["Censored Non-Numeric Tokens", `${nCensored} (raw TEXT preserved)`]);
+    }
+    if (summary) {
+      pairs.push(["Mean", fmtNum(summary.mean)]);
+      pairs.push(["Sample SD", fmtNum(summary.stddev)]);
+      pairs.push(["Median", fmtNum(summary.median)]);
+      pairs.push(["IQR [Q25, Q75]", `[${fmtNum(summary.p25)}, ${fmtNum(summary.p75)}]`]);
+      pairs.push(["Min .. Max", `${fmtNum(summary.min)} .. ${fmtNum(summary.max)}`]);
+    }
+    if (distModel) {
+      if (distModel.skewness !== null && distModel.skewness !== undefined) {
+        pairs.push(["Skewness", distModel.skewness.toFixed(3)]);
+      }
+      if (distModel.excess_kurtosis !== null && distModel.excess_kurtosis !== undefined) {
+        pairs.push(["Excess Kurtosis", distModel.excess_kurtosis.toFixed(3)]);
+      }
+      if (distModel.normality_p !== null && distModel.normality_p !== undefined) {
+        pairs.push(["Jarque–Bera Normality p", fmtP(distModel.normality_p)]);
+      }
+      if (distModel.iqr_outlier_count !== null && distModel.iqr_outlier_count !== undefined) {
+        pairs.push(["IQR Outliers", String(distModel.iqr_outlier_count)]);
+      }
+      if (distMode === "ecdf" && distModel.km_curve) {
+        const km = distModel.km_curve;
+        pairs.push([
+          "Curve Mode",
+          distModel.has_right_censoring ? "Kaplan–Meier S(t)" : "Empirical CDF F(x)",
+        ]);
+        pairs.push(["Observed / Events", `${km.n_obs} (${km.n_events} events, ${km.n_right_censored} right-censored)`]);
+        if (km.median_survival !== null && km.median_survival !== undefined) {
+          pairs.push(["Median Survival S(t)=0.5", fmtNum(km.median_survival)]);
+        }
+      }
+    }
+    if (distMode !== "ecdf" && serverHist && Array.isArray(serverHist.bins) && serverHist.bins.length > 0) {
+      serverHist.bins.forEach((b, idx) => {
+        pairs.push([
+          `Bin ${idx + 1} [${fmtNum(b.start)} .. ${fmtNum(b.end)}]`,
+          String(b.count),
+        ]);
+      });
+    } else if (!summary && Array.isArray(attr.top_values) && attr.top_values.length > 0) {
+      for (const tv of attr.top_values.slice(0, 8)) {
+        pairs.push([`Value "${tv.value}"`, `${tv.count} (${Math.round(tv.ratio * 100)}%)`]);
+      }
+    }
+    renderKeyValueSummaryTable(tableEl, pairs);
+  }
+
+  function renderDistributionViewInto(targets, ctx) {
+    const prevTargets = distRenderTargets;
+    distRenderTargets = targets;
+    try {
+      clearNode(targets.svgHost);
+      if (targets.summaryTable) clearNode(targets.summaryTable);
+      if (!ctx.visibility) return;
+
+      const desc = ctx.visibility.descriptor;
+      const rows = ctx.visibility.rows;
+      const attrs = allAttributesOf(desc);
+      const attr = attrs.find((a) => a.column_name === ctx.distCol) || attrs[0];
+      if (!attr) {
+        const p = document.createElement("p");
+        p.className = "empty-inline";
+        p.textContent = "Attribute is unavailable for this target.";
+        targets.svgHost.appendChild(p);
+        targets.figcaption.textContent = "";
+        return;
+      }
+
+      if (targets.roleBadge) {
+        targets.roleBadge.textContent = `[${attr.role.toUpperCase()}] ${attr.sqlite_type} / ${attr.logical_type}`;
+      }
+      if (targets.kpiTotal) targets.kpiTotal.textContent = String(attr.n_total);
+      if (targets.kpiValid) targets.kpiValid.textContent = String(attr.n_non_null);
+      if (targets.kpiZero) targets.kpiZero.textContent = String(attr.n_zero);
+      if (targets.kpiNull) targets.kpiNull.textContent = String(attr.n_null);
+
+      const serverHist = (ctx.visibility.histograms || {})[attr.column_name];
+      const summary = attr.numeric_summary || attr.censored_numeric_summary || null;
+      const isNumericLike = Boolean(summary || serverHist);
+      const distModel = ctx.distModel || null;
+      const distMode = ctx.distMode || "hist";
+
+      renderDistributionSummaryTable(
+        targets.summaryTable,
+        attr,
+        serverHist,
+        summary,
+        distModel,
+        distMode
+      );
+
+      if (distMode === "ecdf" && isNumericLike) {
+        if (distModel && distModel.km_curve) {
+          renderDistributionEcdfSvg(attr, distModel);
+        } else {
+          const p = document.createElement("p");
+          p.className = "empty-inline";
+          p.textContent = "Computing exact ECDF / Kaplan–Meier step curve…";
+          targets.svgHost.appendChild(p);
+          targets.figcaption.textContent = "";
+        }
+        return;
+      }
+
+      if (serverHist && serverHist.bins && serverHist.bins.length > 0) {
+        renderServerHistogramSvg(attr, serverHist, summary);
+        if (distModel) {
+          targets.figcaption.textContent += formatDistMomentSuffix(distModel);
+        }
+      } else if (summary) {
+        renderNumericHistogramFallbackSvg(attr, rows, summary);
+        if (distModel) {
+          targets.figcaption.textContent += formatDistMomentSuffix(distModel);
+        }
+      } else {
+        renderCategoryBarsSvg(attr);
+      }
+    } finally {
+      distRenderTargets = prevTargets;
+    }
+  }
+
   function renderDistributionCard(skipFetch = false) {
-    clearNode(el.distSvgHost);
-    if (!state.visibility) return;
+    if (!state.visibility) {
+      clearNode(el.distSvgHost);
+      if (el.distSummaryTable) clearNode(el.distSummaryTable);
+      syncDashboardButtons();
+      return;
+    }
 
     const desc = state.visibility.descriptor;
-    const rows = state.visibility.rows;
     const attrs = allAttributesOf(desc);
     const attr = attrs.find((a) => a.column_name === state.distCol) || attrs[0];
     if (!attr) return;
@@ -4815,12 +5153,6 @@
       el.btnDistEcdf.setAttribute("aria-pressed", state.distMode === "ecdf" ? "true" : "false");
     }
 
-    el.distRoleBadge.textContent = `[${attr.role.toUpperCase()}] ${attr.sqlite_type} / ${attr.logical_type}`;
-    el.kpiTotal.textContent = String(attr.n_total);
-    el.kpiValid.textContent = String(attr.n_non_null);
-    el.kpiZero.textContent = String(attr.n_zero);
-    el.kpiNull.textContent = String(attr.n_null);
-
     const serverHist = (state.visibility.histograms || {})[attr.column_name];
     const summary = attr.numeric_summary || attr.censored_numeric_summary || null;
     const isNumericLike = Boolean(summary || serverHist);
@@ -4829,32 +5161,26 @@
       fetchDistModel(attr.column_name);
     }
 
-    if (state.distMode === "ecdf" && isNumericLike) {
-      if (distModel && distModel.km_curve) {
-        renderDistributionEcdfSvg(attr, distModel);
-      } else {
-        const p = document.createElement("p");
-        p.className = "empty-inline";
-        p.textContent = "Computing exact ECDF / Kaplan–Meier step curve…";
-        el.distSvgHost.appendChild(p);
-        el.distFigcaption.textContent = "";
-      }
-      return;
-    }
+    syncDashboardButtons();
 
-    if (serverHist && serverHist.bins && serverHist.bins.length > 0) {
-      renderServerHistogramSvg(attr, serverHist, summary);
-      if (distModel) {
-        el.distFigcaption.textContent += formatDistMomentSuffix(distModel);
+    renderDistributionViewInto(
+      {
+        roleBadge: el.distRoleBadge,
+        kpiTotal: el.kpiTotal,
+        kpiValid: el.kpiValid,
+        kpiZero: el.kpiZero,
+        kpiNull: el.kpiNull,
+        svgHost: el.distSvgHost,
+        figcaption: el.distFigcaption,
+        summaryTable: el.distSummaryTable,
+      },
+      {
+        visibility: state.visibility,
+        distModel,
+        distCol: attr.column_name,
+        distMode: state.distMode,
       }
-    } else if (summary) {
-      renderNumericHistogramFallbackSvg(attr, rows, summary);
-      if (distModel) {
-        el.distFigcaption.textContent += formatDistMomentSuffix(distModel);
-      }
-    } else {
-      renderCategoryBarsSvg(attr);
-    }
+    );
   }
 
   function renderDistributionEcdfSvg(attr, distModel) {
@@ -4864,8 +5190,8 @@
       const p = document.createElement("p");
       p.className = "empty-inline";
       p.textContent = `No numeric or censored observations for ECDF / Kaplan–Meier on ${attr.original_name}.`;
-      el.distSvgHost.appendChild(p);
-      el.distFigcaption.textContent = "";
+      distRenderTargets.svgHost.appendChild(p);
+      distRenderTargets.figcaption.textContent = "";
       return;
     }
 
@@ -4986,11 +5312,11 @@
       });
     }
 
-    el.distSvgHost.appendChild(svg);
+    distRenderTargets.svgHost.appendChild(svg);
     const kindTxt = survivalMode
       ? `Kaplan–Meier S(t) · n=${km.n_obs} (${km.n_events} events, ${km.n_right_censored} right-censored [+]) · Dashed = Greenwood 95% CI`
       : `Exact ECDF F(x) · n=${km.n_obs} · Dashed = Greenwood 95% CI`;
-    el.distFigcaption.textContent = `${kindTxt}${formatDistMomentSuffix(distModel)}`;
+    distRenderTargets.figcaption.textContent = `${kindTxt}${formatDistMomentSuffix(distModel)}`;
   }
 
   function renderServerHistogramSvg(attr, hist, summaryObj) {
@@ -5000,14 +5326,7 @@
     const plotW = W - m.left - m.right;
     const plotH = H - m.top - m.bottom;
 
-    const svg = svgEl("svg", {
-      viewBox: `0 0 ${W} ${H}`,
-      role: "img",
-      "aria-labelledby": "dist-svg-title",
-    });
-    svg.appendChild(
-      svgEl("title", { id: "dist-svg-title" }, `Histogram of ${formatAttrLabel(attr)}`)
-    );
+    const svg = makeChartSvg(W, H, "dist-svg-title", `Histogram of ${formatAttrLabel(attr)}`);
 
     const bins = hist.bins;
     const maxCount = Math.max(...bins.map((b) => b.count), 1);
@@ -5150,7 +5469,7 @@
       )
     );
 
-    el.distSvgHost.appendChild(svg);
+    distRenderTargets.svgHost.appendChild(svg);
 
     const nCensored = attr.n_censored || hist.n_censored || 0;
     const censoredNote =
@@ -5158,13 +5477,13 @@
         ? ` · Censored non-numeric tokens: ${nCensored} (raw TEXT preserved)`
         : "";
     if (hist.is_censored || nCensored > 0) {
-      sPill(svg, svg.viewBox.baseVal.width - 10, 18, `[<LOD] ${nCensored} censored`, "var(--accent-yellow)", {
+      sPill(svg, W - 10, 18, `[<LOD] ${nCensored} censored`, "var(--accent-yellow)", {
         anchor: "end",
         size: 10,
         dash: "3 2",
       });
     }
-    el.distFigcaption.textContent = `Mean=${fmtNum(ns.mean)}, SD=${fmtNum(ns.stddev)}, Median=${fmtNum(medV)}, IQR=[${fmtNum(ns.p25)}, ${fmtNum(ns.p75)}]${censoredNote}`;
+    distRenderTargets.figcaption.textContent = `Mean=${fmtNum(ns.mean)}, SD=${fmtNum(ns.stddev)}, Median=${fmtNum(medV)}, IQR=[${fmtNum(ns.p25)}, ${fmtNum(ns.p75)}]${censoredNote}`;
   }
 
   function renderNumericHistogramFallbackSvg(attr, rows, ns) {
@@ -5218,18 +5537,16 @@
     const rightPad = 76;
     const plotW = W - labelW - rightPad;
 
-    const svg = svgEl("svg", {
-      viewBox: `0 0 ${W} ${H}`,
-      role: "img",
-      "aria-labelledby": "dist-svg-title",
-    });
-    svg.appendChild(
-      svgEl("title", { id: "dist-svg-title" }, `Top value frequencies for ${attr.original_name}`)
+    const svg = makeChartSvg(
+      W,
+      H,
+      "dist-svg-title",
+      `Top value frequencies for ${attr.original_name}`
     );
 
     if (items.length === 0) {
-      el.distSvgHost.appendChild(svg);
-      el.distFigcaption.textContent = "All values are NULL.";
+      distRenderTargets.svgHost.appendChild(svg);
+      distRenderTargets.figcaption.textContent = "All values are NULL.";
       return;
     }
 
@@ -5276,8 +5593,8 @@
       );
     });
 
-    el.distSvgHost.appendChild(svg);
-    el.distFigcaption.textContent = `Showing top ${items.length} of ${attr.n_distinct} distinct non-null values.`;
+    distRenderTargets.svgHost.appendChild(svg);
+    distRenderTargets.figcaption.textContent = `Showing top ${items.length} of ${attr.n_distinct} distinct non-null values.`;
   }
 
   // GRAPH C: COMPLETENESS & CROSS-FILE ASSOCIATIONS
@@ -5803,7 +6120,7 @@
           ctl.set(100, "Done");
         }
       );
-      selectTab(el.tabs[0]);
+      selectTabByPanel("panel-graphs");
       if (createdTitle) announce(`Created combined view ${createdTitle}.`);
     } catch (err) {
       if (err && err.isCancelled) {
@@ -5868,7 +6185,7 @@
           ctl.set(100, "Done");
         }
       );
-      selectTab(el.tabs[0]);
+      selectTabByPanel("panel-graphs");
       if (createdTitle) announce(`Created linked view ${createdTitle}.`);
     } catch (err) {
       if (err && err.isCancelled) {
@@ -6073,7 +6390,7 @@
   }
 
   el.btnJumpOrganize.addEventListener("click", () => {
-    selectTab(el.tabs[2], { moveFocus: true });
+    selectTabByPanel("panel-organize", { moveFocus: true });
   });
 
   // ---------------------------------------------------------------------------------------------
@@ -7564,6 +7881,749 @@
         ])
       )
     );
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // [00] USER-DRIVEN MAIN DASHBOARD (MAX 4 MODULES PACKAGED FROM [A] AND [B])
+  // ---------------------------------------------------------------------------------------------
+  const ASSOC_MODE_LABELS = {
+    grouped: "Group × Measure",
+    scatter: "Measure × Measure",
+    temporal: "Temporal / Trend",
+    categorical: "Category × Category",
+    pca: "Multivariate PCA",
+  };
+  const dashboardHostBundles = new Map();
+
+  function syncDashboardButtons() {
+    const count = state.dashboardModules.length;
+    const max = state.maxDashboardModules || 4;
+    const isFull = count >= max;
+    const hasVis = Boolean(state.activeTargetId && state.visibility);
+
+    if (el.statModules) {
+      el.statModules.textContent = `DASHBOARD: ${count} / ${max}`;
+    }
+    if (el.dashboardSlotBadge) {
+      el.dashboardSlotBadge.textContent = `${count} / ${max} MODULES`;
+    }
+    if (el.btnDashboardClear) {
+      el.btnDashboardClear.hidden = count === 0;
+    }
+    if (el.dashboardStatusNote) {
+      el.dashboardStatusNote.textContent = isFull
+        ? `Main dashboard is at capacity (${count} / ${max} modules). Remove a module below to add another from [A] or [B].`
+        : `Package up to ${max} modules from [A] Pairwise Association Graph or [B] Attribute Distribution & 0 / NULL Integrity in [01] Visibility Graphs (${count} / ${max} used).`;
+    }
+
+    const labelText = isFull
+      ? `Dashboard Full (${count}/${max})`
+      : `+ Add to Dashboard (${count}/${max})`;
+
+    if (el.btnAddAssocModule) {
+      let assocReady = hasVis;
+      if (hasVis) {
+        const desc = state.visibility.descriptor;
+        if (state.assocMode === "pca") {
+          assocReady = (desc.measures || []).length >= 3;
+        } else {
+          assocReady = Boolean(state.assocX && state.assocY);
+        }
+      }
+      el.btnAddAssocModule.textContent = labelText;
+      el.btnAddAssocModule.setAttribute(
+        "aria-label",
+        `${labelText} — [A] Pairwise Association`
+      );
+      el.btnAddAssocModule.disabled = isFull || !assocReady || state.addingDashboardModule;
+    }
+
+    if (el.btnAddDistModule) {
+      const distReady = hasVis && Boolean(state.distCol);
+      el.btnAddDistModule.textContent = labelText;
+      el.btnAddDistModule.setAttribute(
+        "aria-label",
+        `${labelText} — [B] Attribute Distribution`
+      );
+      el.btnAddDistModule.disabled = isFull || !distReady || state.addingDashboardModule;
+    }
+  }
+
+  function isModuleCrossLink(mod, vis) {
+    if (!vis || !mod || mod.kind !== "pairwise_association") return false;
+    if (mod.assoc_mode === "grouped") {
+      return (vis.grouped_associations || []).some(
+        (g) => g.group_col === mod.x_col && g.measure_col === mod.y_col && g.is_cross_link
+      );
+    }
+    if (mod.assoc_mode === "scatter") {
+      return (vis.numeric_associations || []).some(
+        (n) =>
+          n.is_cross_link &&
+          ((n.x_col === mod.x_col && n.y_col === mod.y_col) ||
+            (n.x_col === mod.y_col && n.y_col === mod.x_col))
+      );
+    }
+    return false;
+  }
+
+  function getModuleModelCacheKey(mod) {
+    if (mod.kind === "attribute_distribution") {
+      return makeDistModelCacheKey(mod.target_id, mod.attribute_col);
+    }
+    return makeAssocModelCacheKey(
+      mod.target_id,
+      mod.assoc_mode,
+      mod.x_col,
+      mod.y_col,
+      mod.group_col,
+      mod.log_x,
+      mod.log_y
+    );
+  }
+
+  async function ensureTargetVisibility(targetId) {
+    if (!targetId) return null;
+    if (state.visibilityByTarget.has(targetId)) {
+      return state.visibilityByTarget.get(targetId);
+    }
+    const vis = await apiJson(
+      `/api/targets/${encodeURIComponent(targetId)}/visibility?limit=1500`
+    );
+    normalizeVisibilityPayload(vis);
+    state.visibilityByTarget.set(targetId, vis);
+    return vis;
+  }
+
+  async function ensureModuleModel(mod, vis) {
+    if (!mod || !vis) return null;
+    const key = getModuleModelCacheKey(mod);
+    if (state.modelCache.has(key)) {
+      return state.modelCache.get(key);
+    }
+    if (mod.kind === "attribute_distribution") {
+      const attrs = allAttributesOf(vis.descriptor);
+      const attr = attrs.find((a) => a.column_name === mod.attribute_col);
+      if (!attr) return null;
+      const serverHist = (vis.histograms || {})[attr.column_name];
+      const summary = attr.numeric_summary || attr.censored_numeric_summary || null;
+      if (!summary && !serverHist) return null;
+      const data = await apiJson(
+        `/api/targets/${encodeURIComponent(mod.target_id)}/model?mode=distribution&x=${encodeURIComponent(mod.attribute_col)}`
+      );
+      state.modelCache.set(key, data);
+      return data;
+    }
+
+    const mode = mod.assoc_mode || "grouped";
+    if (mode !== "pca" && (!mod.x_col || !mod.y_col)) return null;
+    const params = new URLSearchParams({ mode });
+    if (mode !== "pca") {
+      params.set("x", mod.x_col);
+      params.set("y", mod.y_col);
+    }
+    if (mod.group_col && (mode === "scatter" || mode === "temporal" || mode === "pca")) {
+      params.set("group", mod.group_col);
+    }
+    if (mode === "scatter") {
+      if (mod.log_x) params.set("log_x", "true");
+      if (mod.log_y) params.set("log_y", "true");
+    }
+    const data = await apiJson(
+      `/api/targets/${encodeURIComponent(mod.target_id)}/model?${params.toString()}`
+    );
+    state.modelCache.set(key, data);
+    return data;
+  }
+
+  function renderDashboardModuleContent(mod, bundle, vis, modelData) {
+    if (!bundle) return;
+    if (!vis) {
+      clearNode(bundle.svgHost);
+      const p = document.createElement("p");
+      p.className = "empty-inline";
+      p.textContent = `Loading data for ${mod.target_id}…`;
+      bundle.svgHost.appendChild(p);
+      bundle.figcaption.textContent = "";
+      return;
+    }
+
+    const desc = vis.descriptor;
+    if (mod.kind === "pairwise_association") {
+      const modeLabel = ASSOC_MODE_LABELS[mod.assoc_mode] || mod.assoc_mode;
+      bundle.metaBadge.textContent = `[A] ${modeLabel} · ${desc.title} (${desc.row_count} rows)`;
+      if (bundle.crossBadge) {
+        bundle.crossBadge.hidden = !isModuleCrossLink(mod, vis);
+      }
+      renderAssociationViewInto(
+        {
+          svgHost: bundle.svgHost,
+          figcaption: bundle.figcaption,
+          inferenceStrip: bundle.inferenceStrip,
+          summaryTable: bundle.summaryTable,
+          posthocWrap: bundle.posthocWrap,
+          posthocTable: bundle.posthocTable,
+        },
+        {
+          visibility: vis,
+          model: modelData || null,
+          assocMode: mod.assoc_mode,
+          assocX: mod.x_col,
+          assocY: mod.y_col,
+          assocShape: mod.group_col || "",
+          trendModel: mod.trend_model || "ols_linear",
+          errorMode: mod.error_mode || "ci95",
+          showOverlay: mod.show_overlay !== false,
+          logX: Boolean(mod.log_x),
+          logY: Boolean(mod.log_y),
+          showResiduals: Boolean(mod.show_residuals),
+          showDensityGrid: Boolean(mod.show_density_grid),
+          showDerivative: Boolean(mod.show_derivative),
+          showCatHeatmap: Boolean(mod.show_cat_heatmap),
+        }
+      );
+    } else {
+      const distLabel = mod.dist_mode === "ecdf" ? "ECDF / Kaplan–Meier" : "Histogram";
+      bundle.metaBadge.textContent = `[B] ${distLabel} · ${desc.title}`;
+      renderDistributionViewInto(
+        {
+          roleBadge: bundle.roleBadge,
+          kpiTotal: bundle.kpiTotal,
+          kpiValid: bundle.kpiValid,
+          kpiZero: bundle.kpiZero,
+          kpiNull: bundle.kpiNull,
+          svgHost: bundle.svgHost,
+          figcaption: bundle.figcaption,
+          summaryTable: bundle.summaryTable,
+        },
+        {
+          visibility: vis,
+          distModel: modelData || null,
+          distCol: mod.attribute_col,
+          distMode: mod.dist_mode || "hist",
+        }
+      );
+    }
+  }
+
+  async function hydrateDashboardModule(mod, bundle, seq) {
+    try {
+      const vis = await ensureTargetVisibility(mod.target_id);
+      if (seq !== state.dashboardHydrateSeq) return;
+      const cachedModel = state.modelCache.get(getModuleModelCacheKey(mod)) || null;
+      renderDashboardModuleContent(mod, bundle, vis, cachedModel);
+      if (!cachedModel) {
+        try {
+          const fetchedModel = await ensureModuleModel(mod, vis);
+          if (seq !== state.dashboardHydrateSeq) return;
+          if (fetchedModel) {
+            renderDashboardModuleContent(mod, bundle, vis, fetchedModel);
+          }
+        } catch (modelErr) {
+          logWarn(
+            `Dashboard module '${mod.title}' model fallback: ${modelErr.message}`,
+            `dash-mod-err:${mod.module_id}`
+          );
+        }
+      }
+    } catch (err) {
+      if (seq !== state.dashboardHydrateSeq) return;
+      clearNode(bundle.svgHost);
+      const p = document.createElement("p");
+      p.className = "diag-alert";
+      p.textContent = `Target '${mod.target_id}' is unavailable (${err.message}). Remove this module to free the slot.`;
+      bundle.svgHost.appendChild(p);
+      bundle.figcaption.textContent = "";
+    }
+  }
+
+  function hydrateAllDashboardModules() {
+    state.dashboardHydrateSeq += 1;
+    const seq = state.dashboardHydrateSeq;
+    for (const mod of state.dashboardModules) {
+      const bundle = dashboardHostBundles.get(mod.module_id);
+      if (bundle) {
+        hydrateDashboardModule(mod, bundle, seq);
+      }
+    }
+  }
+
+  async function saveModuleNotes(moduleId, notesText, statusEl) {
+    if (statusEl) statusEl.textContent = "Saving…";
+    try {
+      const data = await apiJson(`/api/dashboard/modules/${encodeURIComponent(moduleId)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ notes: notesText }),
+      });
+      state.dashboardModules = data.modules || state.dashboardModules;
+      if (statusEl) statusEl.textContent = "Saved";
+    } catch (err) {
+      if (statusEl) statusEl.textContent = "Save failed";
+      logError(`Unable to save module notes: ${err.message}`);
+    }
+  }
+
+  async function moveDashboardModule(moduleId, newPosition) {
+    try {
+      const data = await apiJson(`/api/dashboard/modules/${encodeURIComponent(moduleId)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ position: newPosition }),
+      });
+      state.dashboardModules = data.modules || [];
+      syncDashboardButtons();
+      renderDashboard();
+      announce(`Moved dashboard module to slot ${newPosition + 1}.`);
+    } catch (err) {
+      logError(`Unable to reorder dashboard module: ${err.message}`);
+    }
+  }
+
+  async function removeDashboardModule(moduleId, removedIdx, title) {
+    const pendingTimer = state.dashboardNoteTimers.get(moduleId);
+    if (pendingTimer) {
+      window.clearTimeout(pendingTimer);
+      state.dashboardNoteTimers.delete(moduleId);
+    }
+    try {
+      const data = await apiJson(`/api/dashboard/modules/${encodeURIComponent(moduleId)}`, {
+        method: "DELETE",
+      });
+      state.dashboardModules = data.modules || [];
+      syncDashboardButtons();
+      renderDashboard();
+      logOk(`Removed '${title}' from [00] Dashboard (${state.dashboardModules.length}/${state.maxDashboardModules}).`);
+      announce(`Removed ${title} from Dashboard (${state.dashboardModules.length} of ${state.maxDashboardModules} modules).`);
+      if (state.dashboardModules.length === 0) {
+        if (el.btnDashboardEmptyGo) el.btnDashboardEmptyGo.focus();
+      } else {
+        const focusIdx = Math.min(removedIdx, state.dashboardModules.length - 1);
+        const focusMod = state.dashboardModules[focusIdx];
+        const focusBundle = focusMod ? dashboardHostBundles.get(focusMod.module_id) : null;
+        if (focusBundle && focusBundle.removeBtn) {
+          focusBundle.removeBtn.focus();
+        }
+      }
+    } catch (err) {
+      logError(`Unable to remove dashboard module: ${err.message}`);
+    }
+  }
+
+  async function inspectModuleInGraphs(mod) {
+    if (!mod || !mod.target_id) return;
+    if (state.activeTargetId !== mod.target_id || !state.visibility) {
+      await selectTarget(mod.target_id);
+    }
+    if (!state.visibility) return;
+
+    if (mod.kind === "pairwise_association") {
+      state.assocMode = mod.assoc_mode || "grouped";
+      state.assocX = mod.x_col || "";
+      state.assocY = mod.y_col || "";
+      state.assocShape = mod.group_col || "";
+      state.trendModel = mod.trend_model || "ols_linear";
+      state.errorMode = mod.error_mode || "ci95";
+      state.showOverlay = mod.show_overlay !== false;
+      state.logX = Boolean(mod.log_x);
+      state.logY = Boolean(mod.log_y);
+      state.showResiduals = Boolean(mod.show_residuals);
+      state.showDensityGrid = Boolean(mod.show_density_grid);
+      state.showDerivative = Boolean(mod.show_derivative);
+      state.showCatHeatmap = Boolean(mod.show_cat_heatmap);
+
+      el.assocOverlayToggle.checked = state.showOverlay;
+      syncAssocControls();
+      el.assocLogX.checked = state.logX;
+      el.assocLogY.checked = state.logY;
+      renderAssociationGraph();
+      renderQuickAssociationChips();
+      selectTabByPanel("panel-graphs");
+      if (el.assocHeading) el.assocHeading.scrollIntoView({ block: "nearest", inline: "nearest" });
+    } else {
+      state.distCol = mod.attribute_col || state.distCol;
+      state.distMode = mod.dist_mode || "hist";
+      el.distColSelect.value = state.distCol;
+      renderDistributionCard();
+      selectTabByPanel("panel-graphs");
+      if (el.distHeading) el.distHeading.scrollIntoView({ block: "nearest", inline: "nearest" });
+    }
+  }
+
+  function renderDashboard() {
+    if (!el.dashboardGrid || !el.dashboardEmpty) return;
+    clearNode(el.dashboardGrid);
+    dashboardHostBundles.clear();
+    syncDashboardButtons();
+
+    const modules = state.dashboardModules || [];
+    if (modules.length === 0) {
+      el.dashboardEmpty.hidden = false;
+      el.dashboardGrid.hidden = true;
+      return;
+    }
+
+    el.dashboardEmpty.hidden = true;
+    el.dashboardGrid.hidden = false;
+    state.dashboardHydrateSeq += 1;
+    const seq = state.dashboardHydrateSeq;
+
+    modules.forEach((mod, idx) => {
+      const slotTag = `[M${idx + 1}]`;
+      const headingId = `dash-mod-heading-${mod.module_id}`;
+      const article = document.createElement("article");
+      article.className = "silo-card graph-card dashboard-module-card";
+      article.dataset.moduleId = mod.module_id;
+      article.dataset.moduleKind = mod.kind;
+      article.setAttribute("aria-labelledby", headingId);
+
+      // Header with title, badges, and disambiguated actions.
+      const head = document.createElement("div");
+      head.className = "card-head dashboard-module-head";
+
+      const titleBlock = document.createElement("div");
+      titleBlock.className = "module-title-block";
+      const h2 = document.createElement("h2");
+      h2.id = headingId;
+      h2.textContent = `${slotTag} ${mod.title}`;
+      titleBlock.appendChild(h2);
+
+      const metaRow = document.createElement("div");
+      metaRow.className = "module-meta-row";
+      let crossBadge = null;
+      if (mod.kind === "pairwise_association") {
+        crossBadge = makePill("◆ [CROSS-LINK]", "blue");
+        crossBadge.hidden = true;
+        metaRow.appendChild(crossBadge);
+      }
+      const metaBadge = document.createElement("span");
+      metaBadge.className = "head-meta";
+      metaBadge.textContent = `${mod.kind === "pairwise_association" ? "[A]" : "[B]"} ${mod.target_id}`;
+      metaRow.appendChild(metaBadge);
+
+      let roleBadge = null;
+      if (mod.kind === "attribute_distribution") {
+        roleBadge = document.createElement("span");
+        roleBadge.className = "head-meta";
+        roleBadge.textContent = "--";
+        metaRow.appendChild(roleBadge);
+      }
+      titleBlock.appendChild(metaRow);
+      head.appendChild(titleBlock);
+
+      const actionsRow = document.createElement("div");
+      actionsRow.className = "module-actions-row";
+
+      const inspectBtn = document.createElement("button");
+      inspectBtn.type = "button";
+      inspectBtn.className = "btn-secondary btn-small";
+      inspectBtn.textContent = "Inspect in [01]";
+      inspectBtn.setAttribute("aria-label", `Inspect in [01] — ${slotTag} ${mod.title}`);
+      inspectBtn.addEventListener("click", () => inspectModuleInGraphs(mod));
+      actionsRow.appendChild(inspectBtn);
+
+      if (modules.length > 1) {
+        const upBtn = document.createElement("button");
+        upBtn.type = "button";
+        upBtn.className = "btn-secondary btn-small";
+        upBtn.textContent = "Move Up";
+        upBtn.setAttribute("aria-label", `Move Up — ${slotTag} ${mod.title}`);
+        upBtn.disabled = idx === 0;
+        upBtn.addEventListener("click", () => moveDashboardModule(mod.module_id, idx - 1));
+        actionsRow.appendChild(upBtn);
+
+        const downBtn = document.createElement("button");
+        downBtn.type = "button";
+        downBtn.className = "btn-secondary btn-small";
+        downBtn.textContent = "Move Down";
+        downBtn.setAttribute("aria-label", `Move Down — ${slotTag} ${mod.title}`);
+        downBtn.disabled = idx === modules.length - 1;
+        downBtn.addEventListener("click", () => moveDashboardModule(mod.module_id, idx + 1));
+        actionsRow.appendChild(downBtn);
+      }
+
+      const removeBtn = document.createElement("button");
+      removeBtn.type = "button";
+      removeBtn.className = "btn-secondary btn-small";
+      removeBtn.textContent = "Remove";
+      removeBtn.setAttribute("aria-label", `Remove — ${slotTag} ${mod.title}`);
+      removeBtn.addEventListener("click", () => removeDashboardModule(mod.module_id, idx, mod.title));
+      actionsRow.appendChild(removeBtn);
+
+      head.appendChild(actionsRow);
+      article.appendChild(head);
+
+      // Packaged statistical/diagnostic notes strip ([A]) or 4-counter KPI grid ([B]).
+      let inferenceStrip = null;
+      let kpiTotal = null;
+      let kpiValid = null;
+      let kpiZero = null;
+      let kpiNull = null;
+      if (mod.kind === "pairwise_association") {
+        inferenceStrip = document.createElement("div");
+        inferenceStrip.className = "inference-strip";
+        inferenceStrip.hidden = true;
+        article.appendChild(inferenceStrip);
+      } else {
+        const kpiGrid = document.createElement("div");
+        kpiGrid.className = "kpi-grid";
+        kpiGrid.setAttribute("aria-label", `Cell semantic integrity counters for ${mod.title}`);
+        const makeKpi = (label) => {
+          const box = document.createElement("div");
+          box.className = "kpi-box";
+          const lbl = document.createElement("span");
+          lbl.className = "kpi-label";
+          lbl.textContent = label;
+          const val = document.createElement("strong");
+          val.className = "kpi-val";
+          val.textContent = "0";
+          box.appendChild(lbl);
+          box.appendChild(val);
+          kpiGrid.appendChild(box);
+          return val;
+        };
+        kpiTotal = makeKpi("TOTAL ROWS");
+        kpiValid = makeKpi("VALID NON-NULL");
+        kpiZero = makeKpi("EXPLICIT ZERO (=0)");
+        kpiNull = makeKpi("MISSING (NULL)");
+        article.appendChild(kpiGrid);
+      }
+
+      // Packaged SVG Figure.
+      const figure = document.createElement("figure");
+      figure.className = "svg-figure";
+      const svgHost = document.createElement("div");
+      svgHost.className = "svg-host";
+      const figcaption = document.createElement("figcaption");
+      figcaption.className = "figure-caption";
+      figure.appendChild(svgHost);
+      figure.appendChild(figcaption);
+      article.appendChild(figure);
+
+      // Packaged Accessible Association & Model (or Distribution) Summary Table.
+      const details = document.createElement("details");
+      details.className = "data-alt-details";
+      const summary = document.createElement("summary");
+      summary.textContent =
+        mod.kind === "pairwise_association"
+          ? "View Accessible Association & Model Summary Table"
+          : "View Accessible Distribution & Integrity Summary Table";
+      details.appendChild(summary);
+
+      const tableWrap = document.createElement("div");
+      tableWrap.className = "table-wrapper";
+      tableWrap.tabIndex = 0;
+      tableWrap.setAttribute("role", "region");
+      tableWrap.setAttribute(
+        "aria-label",
+        `${mod.kind === "pairwise_association" ? "Association summary table" : "Attribute distribution summary table"} for ${mod.title}`
+      );
+      const summaryTable = document.createElement("table");
+      tableWrap.appendChild(summaryTable);
+      details.appendChild(tableWrap);
+
+      let posthocWrap = null;
+      let posthocTable = null;
+      if (mod.kind === "pairwise_association") {
+        posthocWrap = document.createElement("div");
+        posthocWrap.className = "posthoc-wrap";
+        posthocWrap.hidden = true;
+        const phHeading = document.createElement("h3");
+        phHeading.className = "sub-heading posthoc-heading";
+        phHeading.textContent = "Holm–Bonferroni Pairwise Post-Hoc Contrasts";
+        const phWrap = document.createElement("div");
+        phWrap.className = "table-wrapper";
+        phWrap.tabIndex = 0;
+        phWrap.setAttribute("role", "region");
+        phWrap.setAttribute("aria-label", `Pairwise post-hoc contrasts for ${mod.title}`);
+        posthocTable = document.createElement("table");
+        phWrap.appendChild(posthocTable);
+        posthocWrap.appendChild(phHeading);
+        posthocWrap.appendChild(phWrap);
+        details.appendChild(posthocWrap);
+      }
+      article.appendChild(details);
+
+      // Editable user notes for this dashboard module.
+      const notesWrap = document.createElement("div");
+      notesWrap.className = "module-notes-wrap";
+      const notesHead = document.createElement("div");
+      notesHead.className = "module-notes-head";
+      const notesId = `module-notes-${mod.module_id}`;
+      const notesLbl = document.createElement("label");
+      notesLbl.htmlFor = notesId;
+      notesLbl.textContent = "Notes";
+      const notesStatus = document.createElement("span");
+      notesStatus.className = "module-notes-status";
+      notesStatus.textContent = mod.notes ? "Saved" : "";
+      notesHead.appendChild(notesLbl);
+      notesHead.appendChild(notesStatus);
+
+      const notesInput = document.createElement("textarea");
+      notesInput.id = notesId;
+      notesInput.className = "module-notes-input";
+      notesInput.setAttribute("rows", "2");
+      notesInput.setAttribute("placeholder", "Add observation notes for this module…");
+      notesInput.value = mod.notes || "";
+
+      notesInput.addEventListener("input", () => {
+        notesStatus.textContent = "Unsaved…";
+        const prev = state.dashboardNoteTimers.get(mod.module_id);
+        if (prev) window.clearTimeout(prev);
+        const timer = window.setTimeout(() => {
+          state.dashboardNoteTimers.delete(mod.module_id);
+          saveModuleNotes(mod.module_id, notesInput.value, notesStatus);
+        }, 350);
+        state.dashboardNoteTimers.set(mod.module_id, timer);
+      });
+      notesInput.addEventListener("change", () => {
+        const prev = state.dashboardNoteTimers.get(mod.module_id);
+        if (prev) {
+          window.clearTimeout(prev);
+          state.dashboardNoteTimers.delete(mod.module_id);
+        }
+        saveModuleNotes(mod.module_id, notesInput.value, notesStatus);
+      });
+
+      notesWrap.appendChild(notesHead);
+      notesWrap.appendChild(notesInput);
+      article.appendChild(notesWrap);
+
+      el.dashboardGrid.appendChild(article);
+
+      const bundle = {
+        article,
+        metaBadge,
+        crossBadge,
+        roleBadge,
+        removeBtn,
+        inferenceStrip,
+        kpiTotal,
+        kpiValid,
+        kpiZero,
+        kpiNull,
+        svgHost,
+        figcaption,
+        summaryTable,
+        posthocWrap,
+        posthocTable,
+      };
+      dashboardHostBundles.set(mod.module_id, bundle);
+
+      const cachedVis = state.visibilityByTarget.get(mod.target_id) || null;
+      const cachedModel = state.modelCache.get(getModuleModelCacheKey(mod)) || null;
+      renderDashboardModuleContent(mod, bundle, cachedVis, cachedModel);
+      if (!cachedVis || !cachedModel) {
+        hydrateDashboardModule(mod, bundle, seq);
+      }
+    });
+  }
+
+  async function addDashboardModule(spec) {
+    if (state.addingDashboardModule || state.isLoading) return;
+    if (state.dashboardModules.length >= state.maxDashboardModules) {
+      const msg = `Main dashboard is limited to ${state.maxDashboardModules} modules. Remove a module in [00] Dashboard first.`;
+      logWarn(msg);
+      announce(msg);
+      syncDashboardButtons();
+      return;
+    }
+    state.addingDashboardModule = true;
+    syncDashboardButtons();
+    try {
+      const data = await apiJson("/api/dashboard/modules", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(spec),
+      });
+      state.dashboardModules = data.modules || [];
+      if (typeof data.max_modules === "number" && data.max_modules > 0) {
+        state.maxDashboardModules = data.max_modules;
+      }
+      renderDashboard();
+      const added = data.module;
+      const title = added ? added.title : "module";
+      logOk(
+        `Added '${title}' to [00] Dashboard (${state.dashboardModules.length}/${state.maxDashboardModules}).`
+      );
+      announce(
+        `Added ${title} to Dashboard (${state.dashboardModules.length} of ${state.maxDashboardModules} modules).`
+      );
+    } catch (err) {
+      logError(`Unable to add dashboard module: ${err.message}`);
+      announce(`Could not add module: ${err.message}`);
+    } finally {
+      state.addingDashboardModule = false;
+      syncDashboardButtons();
+    }
+  }
+
+  if (el.btnAddAssocModule) {
+    el.btnAddAssocModule.addEventListener("click", () => {
+      if (!state.activeTargetId || !state.visibility) return;
+      addDashboardModule({
+        kind: "pairwise_association",
+        target_id: state.activeTargetId,
+        assoc_mode: state.assocMode,
+        x_col: state.assocMode === "pca" ? "" : state.assocX,
+        y_col: state.assocMode === "pca" ? "" : state.assocY,
+        group_col: state.assocShape || "",
+        trend_model: state.trendModel || "ols_linear",
+        error_mode: state.errorMode || "ci95",
+        show_overlay: Boolean(state.showOverlay),
+        log_x: Boolean(state.logX),
+        log_y: Boolean(state.logY),
+        show_residuals: Boolean(state.showResiduals),
+        show_density_grid: Boolean(state.showDensityGrid),
+        show_derivative: Boolean(state.showDerivative),
+        show_cat_heatmap: Boolean(state.showCatHeatmap),
+      });
+    });
+  }
+
+  if (el.btnAddDistModule) {
+    el.btnAddDistModule.addEventListener("click", () => {
+      if (!state.activeTargetId || !state.visibility || !state.distCol) return;
+      addDashboardModule({
+        kind: "attribute_distribution",
+        target_id: state.activeTargetId,
+        attribute_col: state.distCol,
+        dist_mode: state.distMode || "hist",
+      });
+    });
+  }
+
+  if (el.btnDashboardOpenGraphs) {
+    el.btnDashboardOpenGraphs.addEventListener("click", () => {
+      selectTabByPanel("panel-graphs", { moveFocus: true });
+    });
+  }
+
+  if (el.btnDashboardEmptyGo) {
+    el.btnDashboardEmptyGo.addEventListener("click", () => {
+      selectTabByPanel("panel-graphs", { moveFocus: true });
+    });
+  }
+
+  if (el.btnDashboardClear) {
+    el.btnDashboardClear.addEventListener("click", async () => {
+      if (state.isLoading || state.dashboardModules.length === 0) return;
+      for (const timer of state.dashboardNoteTimers.values()) {
+        window.clearTimeout(timer);
+      }
+      state.dashboardNoteTimers.clear();
+      try {
+        const data = await apiJson("/api/dashboard/clear", { method: "POST" });
+        state.dashboardModules = data.modules || [];
+        syncDashboardButtons();
+        renderDashboard();
+        logOk("Cleared all modules from [00] Dashboard.");
+        announce("Cleared all dashboard modules.");
+        if (el.btnDashboardEmptyGo) el.btnDashboardEmptyGo.focus();
+      } catch (err) {
+        logError(`Unable to clear dashboard: ${err.message}`);
+      }
+    });
   }
 
   // INITIAL BOOTSTRAP

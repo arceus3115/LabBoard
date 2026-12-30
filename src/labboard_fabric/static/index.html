@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="color-scheme" content="light dark">
-  <title>LabBoard // Local Data Visibility</title>
+  <title>LabBoard</title>
   <link rel="stylesheet" href="/static/styles.css">
   <script src="/static/app.js" defer></script>
 </head>
@@ -13,13 +13,14 @@
 
   <header class="top-bar">
     <div class="brand-block">
-      <h1 id="main-heading" tabindex="-1">LABBOARD // DATA FABRIC</h1>
+      <h1 id="main-heading" tabindex="-1">LABBOARD</h1>
     </div>
 
     <div class="header-actions">
       <div class="telemetry-strip" id="telemetry-strip" aria-label="Workspace telemetry">
         <span class="mono-badge" id="stat-datasets">DATASETS: 0</span>
         <span class="mono-badge" id="stat-views">VIEWS: 0</span>
+        <span class="mono-badge" id="stat-modules">DASHBOARD: 0 / 4</span>
         <span class="mono-badge" id="stat-latency">LAST INGEST: --</span>
       </div>
       <div class="header-buttons">
@@ -36,10 +37,10 @@
   </header>
 
   <main class="workspace-shell">
-    <!-- SILO 00: COMPACT UPLOAD & ACTIVE TARGET -->
+    <!-- COMPACT UPLOAD & ACTIVE TARGET -->
     <section class="silo-card upload-silo" aria-labelledby="upload-heading">
       <div class="card-head">
-        <h2 id="upload-heading">[00] INGEST DATA FILES</h2>
+        <h2 id="upload-heading">INGEST DATA FILES</h2>
       </div>
 
       <form
@@ -79,9 +80,17 @@
         <button
           type="button"
           role="tab"
-          id="tab-graphs"
+          id="tab-dashboard"
           aria-selected="true"
           tabindex="0"
+          data-panel="panel-dashboard"
+        >[00] DASHBOARD</button>
+        <button
+          type="button"
+          role="tab"
+          id="tab-graphs"
+          aria-selected="false"
+          tabindex="-1"
           data-panel="panel-graphs"
         >[01] VISIBILITY GRAPHS</button>
         <button
@@ -110,8 +119,37 @@
         >[04] RAW ROWS</button>
       </div>
 
+      <!-- PANEL 0: USER-DRIVEN MAIN DASHBOARD (MAX 4 MODULES) -->
+      <div id="panel-dashboard" role="tabpanel" aria-labelledby="tab-dashboard" tabindex="0">
+        <div class="panel-body">
+          <section class="silo-card dashboard-toolbar-card" aria-labelledby="dashboard-heading">
+            <div class="card-head">
+              <h2 id="dashboard-heading">[00] USER DASHBOARD</h2>
+              <div class="head-meta-group">
+                <span class="mono-badge" id="dashboard-slot-badge">0 / 4 MODULES</span>
+                <button type="button" id="btn-dashboard-open-graphs" class="btn-secondary btn-small">Open [01] Visibility Graphs</button>
+                <button type="button" id="btn-dashboard-clear" class="btn-secondary btn-small" hidden>Clear Dashboard</button>
+              </div>
+            </div>
+            <p id="dashboard-status-note" class="diag-note">
+              Package up to 4 modules from [A] Pairwise Association Graph or [B] Attribute Distribution &amp; 0 / NULL Integrity in [01] Visibility Graphs.
+            </p>
+          </section>
+
+          <div id="dashboard-empty" class="silo-card empty-state">
+            <h2>NO DASHBOARD MODULES ADDED YET</h2>
+            <p>Configure a graph in <strong>[01] VISIBILITY GRAPHS</strong> &mdash; either <strong>[A] Pairwise Association</strong> or <strong>[B] Attribute Distribution</strong> &mdash; and click <strong>Add to Dashboard</strong> (limit 4 modules).</p>
+            <div class="empty-actions">
+              <button type="button" id="btn-dashboard-empty-go" class="btn-primary">Open [01] Visibility Graphs</button>
+            </div>
+          </div>
+
+          <div id="dashboard-grid" class="dashboard-grid" hidden></div>
+        </div>
+      </div>
+
       <!-- PANEL 1: VISIBILITY GRAPHS -->
-      <div id="panel-graphs" role="tabpanel" aria-labelledby="tab-graphs" tabindex="0">
+      <div id="panel-graphs" role="tabpanel" aria-labelledby="tab-graphs" hidden="until-found">
         <div class="panel-body">
           <div id="graphs-empty" class="silo-card empty-state">
             <h2>NO ACTIVE DATASET SELECTED</h2>
@@ -126,6 +164,13 @@
                 <span class="head-meta-group">
                   <span class="pill pill-blue" id="assoc-cross-badge" hidden>&#9670; [CROSS-LINK]</span>
                   <span class="head-meta" id="assoc-target-badge">--</span>
+                  <button
+                    type="button"
+                    id="btn-add-assoc-module"
+                    class="btn-primary btn-small"
+                    aria-label="+ Add to Dashboard (0/4) — [A] Pairwise Association"
+                    disabled
+                  >+ Add to Dashboard (0/4)</button>
                 </span>
               </div>
 
@@ -249,7 +294,16 @@
               <article class="silo-card graph-card" aria-labelledby="dist-heading">
                 <div class="card-head">
                   <h2 id="dist-heading">[B] ATTRIBUTE DISTRIBUTION &amp; 0 / NULL INTEGRITY</h2>
-                  <span class="head-meta" id="dist-role-badge">--</span>
+                  <span class="head-meta-group">
+                    <span class="head-meta" id="dist-role-badge">--</span>
+                    <button
+                      type="button"
+                      id="btn-add-dist-module"
+                      class="btn-primary btn-small"
+                      aria-label="+ Add to Dashboard (0/4) — [B] Attribute Distribution"
+                      disabled
+                    >+ Add to Dashboard (0/4)</button>
+                  </span>
                 </div>
 
                 <div class="control-row">
@@ -286,6 +340,13 @@
                   <div id="dist-svg-host" class="svg-host"></div>
                   <figcaption id="dist-figcaption" class="figure-caption"></figcaption>
                 </figure>
+
+                <details class="data-alt-details">
+                  <summary>View Accessible Distribution &amp; Integrity Summary Table</summary>
+                  <div tabindex="0" role="region" aria-label="Attribute distribution summary table" class="table-wrapper">
+                    <table id="dist-summary-table"></table>
+                  </div>
+                </details>
               </article>
 
               <!-- GRAPH CARD C: COMPLETENESS & CROSS-FILE ASSOCIATIONS -->
