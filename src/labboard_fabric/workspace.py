@@ -2,15 +2,21 @@
 
 from __future__ import annotations
 
+import datetime as dt
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal
 
 from labboard_fabric.catalog import FabricCatalog
+from labboard_fabric.exceptions import CatalogNotFoundError, DashboardLimitError
 from labboard_fabric.ingest import MAX_DECOMPRESSED_BYTES
 from labboard_fabric.models import (
+    MAX_DASHBOARD_MODULES,
     AlignmentCandidateSuggestion,
     AlignmentSpec,
+    AttributeProfile,
+    DashboardModuleRecord,
+    DashboardModuleSpec,
     DatasetRecord,
     EntityLinkSpec,
     IngestionMetrics,
@@ -348,3 +354,163 @@ class FabricWorkspace:
     ) -> list[dict[str, Any]]:
         """Query rows from any registered dataset or organized view."""
         return self._catalog.fetch_rows(target_id, limit=limit, offset=offset)
+
+    def list_dashboard_modules(self) -> list[DashboardModuleRecord]:
+        """Return all persisted [00] Dashboard modules in display order."""
+        return self._catalog.list_dashboard_modules()
+
+    def add_dashboard_module(self, spec: DashboardModuleSpec) -> DashboardModuleRecord:
+        """Validate, package, and persist a [00] Dashboard module (capped at 4)."""
+        existing = self._catalog.list_dashboard_modules()
+        if len(existing) >= MAX_DASHBOARD_MODULES:
+            raise DashboardLimitError(
+                f"Main dashboard is limited to {MAX_DASHBOARD_MODULES} modules. "
+                "Remove an existing module before adding another."
+            )
+
+        descriptor = self.describe_for_dashboard(spec.target_id)
+        all_attrs: tuple[AttributeProfile, ...] = (
+            *descriptor.identifiers,
+            *descriptor.dimensions,
+            *descriptor.measures,
+            *descriptor.temporals,
+            *descriptor.metadata_attributes,
+        )
+        attr_by_col = {attr.column_name: attr for attr in all_attrs}
+
+        def _fmt_attr(attr: AttributeProfile) -> str:
+            unit = attr.unit_hint.normalized_unit
+            if not unit or unit in attr.original_name:
+                return attr.original_name
+            return f"{attr.original_name} [{unit}]"
+
+        custom_title = spec.title.strip() if spec.title else ""
+
+        if spec.kind == "pairwise_association":
+            if spec.group_col and spec.group_col not in attr_by_col:
+                raise CatalogNotFoundError(
+                    f"Attribute '{spec.group_col}' not found in target '{spec.target_id}'."
+                )
+            if spec.assoc_mode == "pca":
+                if len(descriptor.measures) < 3:
+                    raise ValueError("PCA dashboard module requires at least 3 numeric measures.")
+                resolved_title = custom_title or f"PCA Biplot ({descriptor.title})"
+            else:
+                if not spec.x_col or not spec.y_col:
+                    raise ValueError(
+                        "Pairwise association dashboard module requires both x_col and y_col."
+                    )
+                if spec.x_col not in attr_by_col:
+                    raise CatalogNotFoundError(
+                        f"Attribute '{spec.x_col}' not found in target '{spec.target_id}'."
+                    )
+                if spec.y_col not in attr_by_col:
+                    raise CatalogNotFoundError(
+                        f"Attribute '{spec.y_col}' not found in target '{spec.target_id}'."
+                    )
+                x_attr = attr_by_col[spec.x_col]
+                y_attr = attr_by_col[spec.y_col]
+                if custom_title:
+                    resolved_title = custom_title
+                elif spec.assoc_mode == "grouped":
+                    resolved_title = f"{x_attr.original_name} → {_fmt_attr(y_attr)}"
+                elif spec.assoc_mode == "scatter":
+                    resolved_title = f"{_fmt_attr(x_attr)} ↔ {_fmt_attr(y_attr)}"
+                elif spec.assoc_mode == "temporal":
+                    resolved_title = f"{x_attr.original_name} ↗ {_fmt_attr(y_attr)}"
+                else:
+                    resolved_title = f"{x_attr.original_name} × {y_attr.original_name}"
+        else:
+            if not spec.attribute_col:
+                raise ValueError("Attribute distribution dashboard module requires attribute_col.")
+            if spec.attribute_col not in attr_by_col:
+                raise CatalogNotFoundError(
+                    f"Attribute '{spec.attribute_col}' not found in target '{spec.target_id}'."
+                )
+            attr = attr_by_col[spec.attribute_col]
+            mode_label = "ECDF / KM" if spec.dist_mode == "ecdf" else "Histogram"
+            resolved_title = custom_title or f"{_fmt_attr(attr)} ({mode_label})"
+
+        existing_ids = {m.module_id for m in existing}
+        seq = 1
+        while f"mod_{seq}" in existing_ids:
+            seq += 1
+        module_id = f"mod_{seq}"
+
+        record = DashboardModuleRecord(
+            module_id=module_id,
+            position=len(existing),
+            created_at=dt.datetime.now(dt.UTC).isoformat(),
+            kind=spec.kind,
+            target_id=spec.target_id,
+            title=resolved_title,
+            notes=spec.notes,
+            assoc_mode=spec.assoc_mode,
+            x_col=spec.x_col,
+            y_col=spec.y_col,
+            group_col=spec.group_col,
+            trend_model=spec.trend_model,
+            error_mode=spec.error_mode,
+            show_overlay=spec.show_overlay,
+            log_x=spec.log_x,
+            log_y=spec.log_y,
+            show_residuals=spec.show_residuals,
+            show_density_grid=spec.show_density_grid,
+            show_derivative=spec.show_derivative,
+            show_cat_heatmap=spec.show_cat_heatmap,
+            attribute_col=spec.attribute_col,
+            dist_mode=spec.dist_mode,
+        )
+        self._catalog.save_dashboard_module(record)
+        return record
+
+    def update_dashboard_module(
+        self,
+        module_id: str,
+        *,
+        notes: str | None = None,
+        title: str | None = None,
+        position: int | None = None,
+    ) -> DashboardModuleRecord:
+        """Update notes, title, and/or display position for a dashboard module."""
+        modules = self._catalog.list_dashboard_modules()
+        target_idx = next((i for i, m in enumerate(modules) if m.module_id == module_id), -1)
+        if target_idx < 0:
+            raise CatalogNotFoundError(f"Dashboard module '{module_id}' not found.")
+
+        current = modules[target_idx]
+        updates: dict[str, Any] = {}
+        if notes is not None:
+            if len(notes) > 4000:
+                raise ValueError("Dashboard module notes must be 4000 characters or fewer.")
+            updates["notes"] = notes
+        if title is not None:
+            cleaned = title.strip()
+            if not cleaned:
+                raise ValueError("Dashboard module title cannot be empty.")
+            updates["title"] = cleaned
+
+        updated = current.model_copy(update=updates) if updates else current
+
+        if position is not None:
+            clamped = max(0, min(len(modules) - 1, int(position)))
+            reordered = [m for m in modules if m.module_id != module_id]
+            reordered.insert(clamped, updated)
+            result = updated
+            for idx, item in enumerate(reordered):
+                normalized = item.model_copy(update={"position": idx})
+                self._catalog.save_dashboard_module(normalized)
+                if normalized.module_id == module_id:
+                    result = normalized
+            return result
+
+        self._catalog.save_dashboard_module(updated)
+        return updated
+
+    def remove_dashboard_module(self, module_id: str) -> None:
+        """Remove a persisted module from [00] Dashboard."""
+        self._catalog.delete_dashboard_module(module_id)
+
+    def clear_dashboard_modules(self) -> None:
+        """Remove all persisted modules from [00] Dashboard."""
+        self._catalog.clear_dashboard_modules()

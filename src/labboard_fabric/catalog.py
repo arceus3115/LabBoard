@@ -24,6 +24,7 @@ from labboard_fabric.ingest import (
 )
 from labboard_fabric.models import (
     AttributeProfile,
+    DashboardModuleRecord,
     DashboardRole,
     DatasetRecord,
     IngestionMetrics,
@@ -371,6 +372,16 @@ class FabricCatalog:
                     "sql_definition" TEXT NOT NULL,
                     "created_at" TEXT NOT NULL,
                     "descriptor_json" TEXT NOT NULL
+                )
+                """
+            )
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS "_lb_dashboard_modules" (
+                    "module_id" TEXT PRIMARY KEY,
+                    "position" INTEGER NOT NULL,
+                    "created_at" TEXT NOT NULL,
+                    "module_json" TEXT NOT NULL
                 )
                 """
             )
@@ -1146,3 +1157,69 @@ class FabricCatalog:
             query = f"SELECT * FROM {quoted_rel}"  # noqa: S608 - quoted via quote_ident
             rows = self._conn.execute(query).fetchall()
         return [dict(row) for row in rows]
+
+    def list_dashboard_modules(self) -> list[DashboardModuleRecord]:
+        """Return persisted [00] Dashboard modules ordered by display position."""
+        rows = self._conn.execute(
+            'SELECT "module_json" FROM "_lb_dashboard_modules" ORDER BY "position" ASC, rowid ASC'
+        ).fetchall()
+        return [DashboardModuleRecord.model_validate_json(row["module_json"]) for row in rows]
+
+    def get_dashboard_module(self, module_id: str) -> DashboardModuleRecord:
+        """Fetch a persisted dashboard module by ID or raise CatalogNotFoundError."""
+        row = self._conn.execute(
+            'SELECT "module_json" FROM "_lb_dashboard_modules" WHERE "module_id" = ?',
+            (module_id,),
+        ).fetchone()
+        if row is None:
+            raise CatalogNotFoundError(f"Dashboard module '{module_id}' not found.")
+        return DashboardModuleRecord.model_validate_json(row["module_json"])
+
+    def save_dashboard_module(self, record: DashboardModuleRecord) -> None:
+        """Insert or update a persisted dashboard module record."""
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO "_lb_dashboard_modules" (
+                    "module_id", "position", "created_at", "module_json"
+                ) VALUES (?, ?, ?, ?)
+                ON CONFLICT("module_id") DO UPDATE SET
+                    "position" = excluded."position",
+                    "created_at" = excluded."created_at",
+                    "module_json" = excluded."module_json"
+                """,
+                (
+                    record.module_id,
+                    record.position,
+                    record.created_at,
+                    record.model_dump_json(),
+                ),
+            )
+
+    def delete_dashboard_module(self, module_id: str) -> None:
+        """Delete a persisted dashboard module and compact remaining positions."""
+        with self._conn:
+            cur = self._conn.execute(
+                'DELETE FROM "_lb_dashboard_modules" WHERE "module_id" = ?',
+                (module_id,),
+            )
+            if cur.rowcount == 0:
+                raise CatalogNotFoundError(f"Dashboard module '{module_id}' not found.")
+            rows = self._conn.execute(
+                'SELECT "module_json" FROM "_lb_dashboard_modules" '
+                'ORDER BY "position" ASC, rowid ASC'
+            ).fetchall()
+            for idx, row in enumerate(rows):
+                rec = DashboardModuleRecord.model_validate_json(row["module_json"])
+                if rec.position != idx:
+                    updated = rec.model_copy(update={"position": idx})
+                    self._conn.execute(
+                        'UPDATE "_lb_dashboard_modules" '
+                        'SET "position" = ?, "module_json" = ? WHERE "module_id" = ?',
+                        (idx, updated.model_dump_json(), updated.module_id),
+                    )
+
+    def clear_dashboard_modules(self) -> None:
+        """Remove all persisted modules from [00] Dashboard."""
+        with self._conn:
+            self._conn.execute('DELETE FROM "_lb_dashboard_modules"')

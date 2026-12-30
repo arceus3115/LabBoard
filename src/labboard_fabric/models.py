@@ -19,6 +19,12 @@ LogicalType = Literal[
 ]
 DashboardRole = Literal["identifier", "dimension", "measure", "temporal", "metadata"]
 CardinalityKind = Literal["1:1", "N:1", "1:N", "M:N", "empty"]
+DashboardModuleKind = Literal["pairwise_association", "attribute_distribution"]
+AssocGraphMode = Literal["grouped", "scatter", "temporal", "categorical", "pca"]
+AssocErrorMode = Literal["ci95", "sd", "sem", "violin_box"]
+DistributionViewMode = Literal["hist", "ecdf"]
+
+MAX_DASHBOARD_MODULES = 4
 
 _FROZEN_CONFIG = ConfigDict(frozen=True, extra="forbid")
 
@@ -250,3 +256,58 @@ class IngestionMetrics(BaseModel):
     sqlite_query_count: int
     peak_memory_mib: float | None = None
     memory_amplification_ratio: float | None = None
+
+
+class DashboardModuleSpec(BaseModel):
+    """User-authored module definition packaged from [A] or [B] for [00] Dashboard."""
+
+    model_config = _FROZEN_CONFIG
+
+    kind: DashboardModuleKind
+    target_id: str
+    title: str | None = None
+    notes: str = Field(default="", max_length=4000)
+    assoc_mode: AssocGraphMode = "grouped"
+    x_col: str = ""
+    y_col: str = ""
+    group_col: str = ""
+    trend_model: str = "ols_linear"
+    error_mode: AssocErrorMode = "ci95"
+    show_overlay: bool = True
+    log_x: bool = False
+    log_y: bool = False
+    show_residuals: bool = False
+    show_density_grid: bool = False
+    show_derivative: bool = False
+    show_cat_heatmap: bool = False
+    attribute_col: str = ""
+    dist_mode: DistributionViewMode = "hist"
+
+
+class DashboardModuleRecord(BaseModel):
+    """Persisted [00] Dashboard module stored in the SQLite workspace catalog."""
+
+    model_config = _FROZEN_CONFIG
+
+    module_id: str
+    position: int
+    created_at: str
+    kind: DashboardModuleKind
+    target_id: str
+    title: str
+    notes: str = ""
+    assoc_mode: AssocGraphMode = "grouped"
+    x_col: str = ""
+    y_col: str = ""
+    group_col: str = ""
+    trend_model: str = "ols_linear"
+    error_mode: AssocErrorMode = "ci95"
+    show_overlay: bool = True
+    log_x: bool = False
+    log_y: bool = False
+    show_residuals: bool = False
+    show_density_grid: bool = False
+    show_derivative: bool = False
+    show_cat_heatmap: bool = False
+    attribute_col: str = ""
+    dist_mode: DistributionViewMode = "hist"

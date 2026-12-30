@@ -34,3 +34,7 @@ class LinkIntegrityError(FabricError):
     def __init__(self, message: str, diagnostics: LinkDiagnostics) -> None:
         super().__init__(message)
         self.diagnostics = diagnostics
+
+
+class DashboardLimitError(FabricError):
+    """Raised when adding a dashboard module exceeds the workspace module cap."""

@@ -1780,3 +1780,230 @@ def test_scatter_4pl_ec50_annotation_stays_inside_plot_bounds() -> None:
             assert not (covers_x and covers_y), (label, rbox, dm)
     finally:
         mw.close()
+
+
+def test_dashboard_modules_crud_four_module_limit_and_sqlite_persistence(tmp_path: Path) -> None:
+    """Dashboard modules persist in SQLite, support [A]/[B] kinds, and enforce the 4-module cap."""
+    db_file = tmp_path / "dashboard_study.sqlite"
+    mw = LabBoardMiddleware(db_file)
+    try:
+        st_demo, _ = _dispatch_json_post(mw, "/api/datasets/demo", {})
+        assert st_demo == 201
+
+        # Empty initially on both /api/dashboard/modules and /api/workspace.
+        r_init = mw.dispatch("GET", "/api/dashboard/modules", {})
+        assert r_init.status == 200
+        init_body = json.loads(r_init.body.decode("utf-8"))
+        assert init_body["modules"] == []
+        assert init_body["max_modules"] == 4
+
+        ws_init = json.loads(mw.dispatch("GET", "/api/workspace", {}).body.decode("utf-8"))
+        assert ws_init["dashboard_modules"] == []
+        assert ws_init["max_dashboard_modules"] == 4
+
+        # Validation errors: unknown target -> 404, missing column -> 404, blank column -> 400.
+        st_bad_t, _ = _dispatch_json_post(
+            mw,
+            "/api/dashboard/modules",
+            {
+                "kind": "attribute_distribution",
+                "target_id": "no_such_target",
+                "attribute_col": "age_years",
+            },
+        )
+        assert st_bad_t == 404
+
+        st_bad_col, _ = _dispatch_json_post(
+            mw,
+            "/api/dashboard/modules",
+            {
+                "kind": "pairwise_association",
+                "target_id": "site_alpha_mri",
+                "assoc_mode": "scatter",
+                "x_col": "age_years",
+                "y_col": "missing_col",
+            },
+        )
+        assert st_bad_col == 404
+
+        st_blank, _ = _dispatch_json_post(
+            mw,
+            "/api/dashboard/modules",
+            {
+                "kind": "attribute_distribution",
+                "target_id": "site_alpha_mri",
+                "attribute_col": "",
+            },
+        )
+        assert st_blank == 400
+
+        # Add 4 modules spanning [A] scatter, [A] grouped, [A] PCA, and [B] distribution.
+        st1, b1 = _dispatch_json_post(
+            mw,
+            "/api/dashboard/modules",
+            {
+                "kind": "pairwise_association",
+                "target_id": "site_alpha_mri",
+                "assoc_mode": "scatter",
+                "x_col": "age_years",
+                "y_col": "hippocampus_vol_mm3",
+                "trend_model": "ols_linear",
+                "show_overlay": True,
+                "notes": "Strong negative slope across age.",
+            },
+        )
+        assert st1 == 201
+        m1 = b1["module"]
+        assert m1["position"] == 0
+        assert "age (years)" in m1["title"]
+        assert "hippocampus_vol" in m1["title"]
+        assert m1["notes"] == "Strong negative slope across age."
+
+        st2, b2 = _dispatch_json_post(
+            mw,
+            "/api/dashboard/modules",
+            {
+                "kind": "pairwise_association",
+                "target_id": "clinical_assay",
+                "assoc_mode": "grouped",
+                "x_col": "cohort",
+                "y_col": "biomarker_crp_mg_l",
+                "error_mode": "violin_box",
+            },
+        )
+        assert st2 == 201
+        m2 = b2["module"]
+        assert m2["position"] == 1
+        assert "cohort →" in m2["title"]
+
+        st3, b3 = _dispatch_json_post(
+            mw,
+            "/api/dashboard/modules",
+            {
+                "kind": "attribute_distribution",
+                "target_id": "clinical_assay",
+                "attribute_col": "analyte_lod_ug_ml",
+                "dist_mode": "hist",
+            },
+        )
+        assert st3 == 201
+        m3 = b3["module"]
+        assert m3["position"] == 2
+        assert "Histogram" in m3["title"]
+
+        st4, b4 = _dispatch_json_post(
+            mw,
+            "/api/dashboard/modules",
+            {
+                "kind": "pairwise_association",
+                "target_id": "site_alpha_mri",
+                "assoc_mode": "pca",
+                "group_col": "site",
+            },
+        )
+        assert st4 == 201
+        m4 = b4["module"]
+        assert m4["position"] == 3
+        assert m4["title"].startswith("PCA Biplot")
+        assert len(b4["modules"]) == 4
+
+        # 5th module MUST be rejected with HTTP 409 DashboardLimitError.
+        st5, b5 = _dispatch_json_post(
+            mw,
+            "/api/dashboard/modules",
+            {
+                "kind": "attribute_distribution",
+                "target_id": "site_alpha_mri",
+                "attribute_col": "age_years",
+                "dist_mode": "ecdf",
+            },
+        )
+        assert st5 == 409
+        assert b5["error"]["type"] == "DashboardLimitError"
+
+        # PATCH notes and reorder position (move m4 from index 3 to index 0).
+        r_patch = mw.dispatch(
+            "PATCH",
+            f"/api/dashboard/modules/{m4['module_id']}",
+            {"Content-Type": "application/json"},
+            json.dumps({"notes": "Site separation along PC1", "position": 0}).encode(),
+        )
+        assert r_patch.status == 200
+        patch_body = json.loads(r_patch.body.decode("utf-8"))
+        assert patch_body["module"]["position"] == 0
+        assert patch_body["module"]["notes"] == "Site separation along PC1"
+        assert [m["module_id"] for m in patch_body["modules"]] == [
+            m4["module_id"],
+            m1["module_id"],
+            m2["module_id"],
+            m3["module_id"],
+        ]
+
+        # Unknown module PATCH/DELETE -> 404.
+        assert (
+            mw.dispatch(
+                "PATCH",
+                "/api/dashboard/modules/mod_missing",
+                {"Content-Type": "application/json"},
+                json.dumps({"notes": "x"}).encode(),
+            ).status
+            == 404
+        )
+        assert mw.dispatch("DELETE", "/api/dashboard/modules/mod_missing", {}).status == 404
+
+        # DELETE one module compacts positions 0..2 and opens the 4th slot again.
+        r_del = mw.dispatch("DELETE", f"/api/dashboard/modules/{m2['module_id']}", {})
+        assert r_del.status == 200
+        del_body = json.loads(r_del.body.decode("utf-8"))
+        assert del_body["removed"] == m2["module_id"]
+        assert [m["position"] for m in del_body["modules"]] == [0, 1, 2]
+
+        st_refill, refill_body = _dispatch_json_post(
+            mw,
+            "/api/dashboard/modules",
+            {
+                "kind": "attribute_distribution",
+                "target_id": "site_alpha_mri",
+                "attribute_col": "age_years",
+                "dist_mode": "ecdf",
+            },
+        )
+        assert st_refill == 201
+        assert len(refill_body["modules"]) == 4
+        assert "ECDF / KM" in refill_body["module"]["title"]
+    finally:
+        mw.close()
+
+    # Reopen persisted SQLite file: all 4 dashboard modules and edited notes survive!
+    mw2 = LabBoardMiddleware(db_file)
+    try:
+        ws2 = json.loads(mw2.dispatch("GET", "/api/workspace", {}).body.decode("utf-8"))
+        assert len(ws2["dashboard_modules"]) == 4
+        assert ws2["dashboard_modules"][0]["notes"] == "Site separation along PC1"
+        assert ws2["dashboard_modules"][1]["notes"] == "Strong negative slope across age."
+
+        # Clear dashboard removes modules while preserving datasets.
+        st_clr, clr_body = _dispatch_json_post(mw2, "/api/dashboard/clear", {})
+        assert st_clr == 200
+        assert clr_body["modules"] == []
+        ws_after_clr = json.loads(mw2.dispatch("GET", "/api/workspace", {}).body.decode("utf-8"))
+        assert len(ws_after_clr["datasets"]) == 3
+        assert ws_after_clr["dashboard_modules"] == []
+
+        # Workspace reset clears both datasets and dashboard modules.
+        st_readd, _ = _dispatch_json_post(
+            mw2,
+            "/api/dashboard/modules",
+            {
+                "kind": "attribute_distribution",
+                "target_id": "site_alpha_mri",
+                "attribute_col": "age_years",
+            },
+        )
+        assert st_readd == 201
+        st_reset, reset_body = _dispatch_json_post(mw2, "/api/workspace/reset", {"confirm": True})
+        assert st_reset == 200
+        assert reset_body["workspace"]["datasets"] == []
+        assert reset_body["workspace"]["dashboard_modules"] == []
+    finally:
+        mw2.close()

@@ -22,6 +22,7 @@ from pydantic import ValidationError
 
 from labboard_fabric.exceptions import (
     CatalogNotFoundError,
+    DashboardLimitError,
     FabricError,
     IngestionError,
     LinkIntegrityError,
@@ -29,7 +30,9 @@ from labboard_fabric.exceptions import (
     UnitConflictError,
 )
 from labboard_fabric.models import (
+    MAX_DASHBOARD_MODULES,
     AlignmentSpec,
+    DashboardModuleSpec,
     EntityLinkSpec,
     SourceFormat,
 )
@@ -398,6 +401,13 @@ class LabBoardMiddleware:
         self._suggestion_cache = (key, (align_suggestions, link_suggestions))
         return align_suggestions, link_suggestions
 
+    def _dashboard_payload(self, **extra: Any) -> dict[str, Any]:
+        return {
+            **extra,
+            "modules": [m.model_dump() for m in self._workspace.list_dashboard_modules()],
+            "max_modules": MAX_DASHBOARD_MODULES,
+        }
+
     def _workspace_snapshot(self, *, include_suggestions: bool = True) -> dict[str, Any]:
         datasets = self._workspace.list_datasets()
         views = self._workspace.list_views()
@@ -409,6 +419,8 @@ class LabBoardMiddleware:
         return {
             "datasets": [d.model_dump() for d in datasets],
             "views": [v.model_dump() for v in views],
+            "dashboard_modules": [m.model_dump() for m in self._workspace.list_dashboard_modules()],
+            "max_dashboard_modules": MAX_DASHBOARD_MODULES,
             "alignment_suggestions": align_suggestions,
             "link_suggestions": link_suggestions,
             "ingestion_metrics": [
@@ -640,6 +652,9 @@ class LabBoardMiddleware:
                 if path == "/api/workspace":
                     with self._locked_operation():
                         return _json_response(200, self._workspace_snapshot())
+                if path == "/api/dashboard/modules":
+                    with self._locked_operation():
+                        return _json_response(200, self._dashboard_payload())
                 if path == "/api/views/upset":
                     raw_ids = query.get("dataset_ids", [""])[0]
                     ds_filter = [t.strip() for t in raw_ids.split(",") if t.strip()] or None
@@ -709,6 +724,41 @@ class LabBoardMiddleware:
                 if path == "/api/operations/cancel":
                     cancelled = self.cancel_active_operations()
                     return _json_response(200, {"status": "ok", "cancelled": cancelled})
+                if path == "/api/dashboard/modules":
+                    payload = self._parse_json_body(body)
+                    spec = DashboardModuleSpec.model_validate(payload)
+                    with self._locked_operation():
+                        record = self._workspace.add_dashboard_module(spec)
+                        return _json_response(
+                            201, self._dashboard_payload(module=record.model_dump())
+                        )
+                if path == "/api/dashboard/clear":
+                    with self._locked_operation():
+                        self._workspace.clear_dashboard_modules()
+                        return _json_response(200, self._dashboard_payload())
+                parts = [unquote(seg) for seg in path.strip("/").split("/") if seg]
+                if len(parts) == 4 and parts[:3] == ["api", "dashboard", "modules"]:
+                    module_id = parts[3]
+                    payload = self._parse_json_body(body)
+                    with self._locked_operation():
+                        updated = self._workspace.update_dashboard_module(
+                            module_id,
+                            notes=payload.get("notes") if "notes" in payload else None,
+                            title=payload.get("title") if "title" in payload else None,
+                            position=payload.get("position") if "position" in payload else None,
+                        )
+                        return _json_response(
+                            200, self._dashboard_payload(module=updated.model_dump())
+                        )
+                if (
+                    len(parts) == 5
+                    and parts[:3] == ["api", "dashboard", "modules"]
+                    and parts[4] == "delete"
+                ):
+                    module_id = parts[3]
+                    with self._locked_operation():
+                        self._workspace.remove_dashboard_module(module_id)
+                        return _json_response(200, self._dashboard_payload(removed=module_id))
                 if path == "/api/datasets/upload":
                     return self._handle_upload(headers, body, query)
                 if path == "/api/datasets/demo":
@@ -847,8 +897,36 @@ class LabBoardMiddleware:
 
                 return _error_response(404, "NotFound", f"Route not found: {path}")
 
+            if method == "PATCH":
+                parts = [unquote(seg) for seg in path.strip("/").split("/") if seg]
+                if len(parts) == 4 and parts[:3] == ["api", "dashboard", "modules"]:
+                    module_id = parts[3]
+                    payload = self._parse_json_body(body)
+                    with self._locked_operation():
+                        updated = self._workspace.update_dashboard_module(
+                            module_id,
+                            notes=payload.get("notes") if "notes" in payload else None,
+                            title=payload.get("title") if "title" in payload else None,
+                            position=payload.get("position") if "position" in payload else None,
+                        )
+                        return _json_response(
+                            200, self._dashboard_payload(module=updated.model_dump())
+                        )
+                return _error_response(404, "NotFound", f"Route not found: {path}")
+
+            if method == "DELETE":
+                parts = [unquote(seg) for seg in path.strip("/").split("/") if seg]
+                if len(parts) == 4 and parts[:3] == ["api", "dashboard", "modules"]:
+                    module_id = parts[3]
+                    with self._locked_operation():
+                        self._workspace.remove_dashboard_module(module_id)
+                        return _json_response(200, self._dashboard_payload(removed=module_id))
+                return _error_response(404, "NotFound", f"Route not found: {path}")
+
             return _error_response(405, "MethodNotAllowed", f"Unsupported method: {method}")
 
+        except DashboardLimitError as exc:
+            return _error_response(409, "DashboardLimitError", str(exc))
         except UnitConflictError as exc:
             return _error_response(409, "UnitConflictError", str(exc))
         except LinkIntegrityError as exc:
@@ -973,5 +1051,11 @@ def create_server(
 
         def do_POST(self) -> None:  # noqa: N802
             self._handle("POST")
+
+        def do_PATCH(self) -> None:  # noqa: N802
+            self._handle("PATCH")
+
+        def do_DELETE(self) -> None:  # noqa: N802
+            self._handle("DELETE")
 
     return ThreadingHTTPServer((host, port), _LabBoardRequestHandler)

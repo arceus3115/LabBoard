@@ -6,6 +6,7 @@ from labboard_fabric.benchmarks import run_ingestion_benchmark_suite
 from labboard_fabric.catalog import FabricCatalog, quote_ident
 from labboard_fabric.exceptions import (
     CatalogNotFoundError,
+    DashboardLimitError,
     FabricError,
     IngestionError,
     LinkIntegrityError,
@@ -14,11 +15,15 @@ from labboard_fabric.exceptions import (
 )
 from labboard_fabric.ingest import ParsedColumn, ParsedDataset, ingest_bytes, ingest_file
 from labboard_fabric.models import (
+    MAX_DASHBOARD_MODULES,
     AlignmentCandidateSuggestion,
     AlignmentSpec,
     AttributeAlignmentItem,
     AttributeProfile,
     CardinalityKind,
+    DashboardModuleKind,
+    DashboardModuleRecord,
+    DashboardModuleSpec,
     DashboardRole,
     DatasetRecord,
     EntityLinkSpec,
@@ -50,6 +55,10 @@ __all__ = [
     "AttributeProfile",
     "CardinalityKind",
     "CatalogNotFoundError",
+    "DashboardLimitError",
+    "DashboardModuleKind",
+    "DashboardModuleRecord",
+    "DashboardModuleSpec",
     "DashboardRole",
     "DatasetRecord",
     "EntityLinkSpec",
@@ -63,6 +72,7 @@ __all__ = [
     "LinkDiagnostics",
     "LinkIntegrityError",
     "LogicalType",
+    "MAX_DASHBOARD_MODULES",
     "NumericSummary",
     "OrganizedViewDescriptor",
     "ParsedColumn",
