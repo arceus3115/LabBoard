@@ -104,8 +104,17 @@ def test_static_frontend_security_accessibility_and_monochrome_invariants() -> N
         "assoc-posthoc-table",
         "btn-dist-hist",
         "btn-dist-ecdf",
+        "tab-dashboard",
+        "panel-dashboard",
+        "dashboard-grid",
+        "btn-add-assoc-module",
+        "btn-add-dist-module",
+        "dist-summary-table",
     ):
         assert f'id="{new_id}"' in html_text
+    # Ensure every HTML id attribute in index.html is unique.
+    html_ids = re.findall(r'\bid="([^"]+)"', html_text)
+    assert len(html_ids) == len(set(html_ids)), "Duplicate id attributes found in index.html"
     assert "Theme: Dark" in html_text
     assert "Theme: Terminal" not in js_text
     assert "Theme: Auto" not in html_text
@@ -1232,6 +1241,8 @@ while ((match = tagRe.exec(html)) !== null) {
   if (/\bhidden\b/.test(fullAttrs)) node.hidden = true;
   const roleM = /role="([^"]+)"/.exec(fullAttrs);
   if (roleM) node.attrs.role = roleM[1];
+  const selM = /aria-selected="([^"]+)"/.exec(fullAttrs);
+  if (selM) node.attrs["aria-selected"] = selM[1];
   const panelM = /data-panel="([^"]+)"/.exec(fullAttrs);
   if (panelM) node.dataset.panel = panelM[1];
   byId.set(id, node);
@@ -1287,8 +1298,171 @@ const windowObj = {
 };
 
 const routes = config.routes;
-async function mockFetch(url) {
+const dashboardStore = {
+  modules: JSON.parse(JSON.stringify(config.initialDashboardModules || [])),
+  maxModules: 4,
+  nextSeq: 1,
+  requests: [],
+};
+
+async function mockFetch(url, options = {}) {
   const key = String(url);
+  const method = String((options && options.method) || "GET").toUpperCase();
+
+  if (config.enableDashboardApi && key.startsWith("/api/dashboard/")) {
+    const bodyObj =
+      options && typeof options.body === "string" && options.body
+        ? JSON.parse(options.body)
+        : {};
+    dashboardStore.requests.push({ method, url: key, body: bodyObj });
+
+    if (method === "GET" && key === "/api/dashboard/modules") {
+      return {
+        ok: true,
+        status: 200,
+        statusText: "OK",
+        async json() {
+          return {
+            modules: JSON.parse(JSON.stringify(dashboardStore.modules)),
+            max_modules: dashboardStore.maxModules,
+          };
+        },
+      };
+    }
+    if (method === "POST" && key === "/api/dashboard/modules") {
+      if (dashboardStore.modules.length >= dashboardStore.maxModules) {
+        return {
+          ok: false,
+          status: 409,
+          statusText: "Conflict",
+          async json() {
+            return {
+              error: {
+                type: "DashboardLimitError",
+                message: `Main dashboard is limited to ${dashboardStore.maxModules} modules.`,
+              },
+            };
+          },
+        };
+      }
+      const id = `mod_${dashboardStore.nextSeq++}`;
+      const title =
+        bodyObj.title ||
+        (bodyObj.kind === "attribute_distribution"
+          ? `${bodyObj.attribute_col} (${bodyObj.dist_mode === "ecdf" ? "ECDF / KM" : "Histogram"})`
+          : bodyObj.assoc_mode === "pca"
+            ? `PCA Biplot (${bodyObj.target_id})`
+            : `${bodyObj.x_col} -> ${bodyObj.y_col}`);
+      const rec = {
+        module_id: id,
+        position: dashboardStore.modules.length,
+        created_at: "2026-12-29T00:00:00+00:00",
+        kind: bodyObj.kind,
+        target_id: bodyObj.target_id,
+        title,
+        notes: bodyObj.notes || "",
+        assoc_mode: bodyObj.assoc_mode || "grouped",
+        x_col: bodyObj.x_col || "",
+        y_col: bodyObj.y_col || "",
+        group_col: bodyObj.group_col || "",
+        trend_model: bodyObj.trend_model || "ols_linear",
+        error_mode: bodyObj.error_mode || "ci95",
+        show_overlay: bodyObj.show_overlay !== false,
+        log_x: Boolean(bodyObj.log_x),
+        log_y: Boolean(bodyObj.log_y),
+        show_residuals: Boolean(bodyObj.show_residuals),
+        show_density_grid: Boolean(bodyObj.show_density_grid),
+        show_derivative: Boolean(bodyObj.show_derivative),
+        show_cat_heatmap: Boolean(bodyObj.show_cat_heatmap),
+        attribute_col: bodyObj.attribute_col || "",
+        dist_mode: bodyObj.dist_mode || "hist",
+      };
+      dashboardStore.modules.push(rec);
+      return {
+        ok: true,
+        status: 201,
+        statusText: "Created",
+        async json() {
+          return {
+            module: JSON.parse(JSON.stringify(rec)),
+            modules: JSON.parse(JSON.stringify(dashboardStore.modules)),
+            max_modules: dashboardStore.maxModules,
+          };
+        },
+      };
+    }
+    if (method === "POST" && key === "/api/dashboard/clear") {
+      dashboardStore.modules = [];
+      return {
+        ok: true,
+        status: 200,
+        statusText: "OK",
+        async json() {
+          return { modules: [], max_modules: dashboardStore.maxModules };
+        },
+      };
+    }
+    const modPrefix = "/api/dashboard/modules/";
+    if (key.startsWith(modPrefix)) {
+      const modId = decodeURIComponent(key.slice(modPrefix.length));
+      const idx = dashboardStore.modules.findIndex((m) => m.module_id === modId);
+      if (idx < 0) {
+        return {
+          ok: false,
+          status: 404,
+          statusText: "Not Found",
+          async json() {
+            return { error: { type: "CatalogNotFoundError", message: "Not found" } };
+          },
+        };
+      }
+      if (method === "PATCH") {
+        const cur = dashboardStore.modules[idx];
+        if (typeof bodyObj.notes === "string") cur.notes = bodyObj.notes;
+        if (typeof bodyObj.title === "string") cur.title = bodyObj.title;
+        if (typeof bodyObj.position === "number") {
+          const maxPos = dashboardStore.modules.length - 1;
+          const clamped = Math.max(0, Math.min(maxPos, bodyObj.position));
+          dashboardStore.modules.splice(idx, 1);
+          dashboardStore.modules.splice(clamped, 0, cur);
+          dashboardStore.modules.forEach((m, i) => {
+            m.position = i;
+          });
+        }
+        return {
+          ok: true,
+          status: 200,
+          statusText: "OK",
+          async json() {
+            return {
+              module: JSON.parse(JSON.stringify(cur)),
+              modules: JSON.parse(JSON.stringify(dashboardStore.modules)),
+              max_modules: dashboardStore.maxModules,
+            };
+          },
+        };
+      }
+      if (method === "DELETE") {
+        dashboardStore.modules.splice(idx, 1);
+        dashboardStore.modules.forEach((m, i) => {
+          m.position = i;
+        });
+        return {
+          ok: true,
+          status: 200,
+          statusText: "OK",
+          async json() {
+            return {
+              removed: modId,
+              modules: JSON.parse(JSON.stringify(dashboardStore.modules)),
+              max_modules: dashboardStore.maxModules,
+            };
+          },
+        };
+      }
+    }
+  }
+
   let payload = routes[key];
   if (payload === undefined) {
     for (const [k, v] of Object.entries(routes)) {
@@ -1369,10 +1543,89 @@ function serializeTree(node) {
   await flush();
 
   const trendSelect = byId.get("assoc-trend-model");
+  const modeGrouped = byId.get("mode-grouped");
   const modeScatter = byId.get("mode-scatter");
+  const modePca = byId.get("mode-pca");
   const overlayToggle = byId.get("assoc-overlay-toggle");
   const svgHost = byId.get("assoc-svg-host");
   const targetRail = byId.get("target-rail");
+  const distColSelect = byId.get("dist-col-select");
+  const btnDistHist = byId.get("btn-dist-hist");
+  const btnDistEcdf = byId.get("btn-dist-ecdf");
+  const btnAddAssoc = byId.get("btn-add-assoc-module");
+  const btnAddDist = byId.get("btn-add-dist-module");
+  const dashboardGrid = byId.get("dashboard-grid");
+  const dashboardEmpty = byId.get("dashboard-empty");
+  const dashboardSlotBadge = byId.get("dashboard-slot-badge");
+  const statModules = byId.get("stat-modules");
+  const btnDashClear = byId.get("btn-dashboard-clear");
+
+  function findFirst(node, predicate) {
+    if (!node) return null;
+    if (predicate(node)) return node;
+    for (const ch of node.childNodes || []) {
+      const hit = findFirst(ch, predicate);
+      if (hit) return hit;
+    }
+    return null;
+  }
+
+  function findAll(node, predicate, acc = []) {
+    if (!node) return acc;
+    if (predicate(node)) acc.push(node);
+    for (const ch of node.childNodes || []) {
+      findAll(ch, predicate, acc);
+    }
+    return acc;
+  }
+
+  const getDashboardSnapshot = () => {
+    const cards = (dashboardGrid.childNodes || []).map((card) => {
+      const h2 = findFirst(card, (n) => n.tagName === "h2");
+      const inf = findFirst(card, (n) => n.className === "inference-strip");
+      const kpis = findAll(card, (n) => n.className === "kpi-box").map((box) => ({
+        label: box.childNodes[0] ? box.childNodes[0].textContent : "",
+        value: box.childNodes[1] ? box.childNodes[1].textContent : "",
+      }));
+      const svg = findFirst(card, (n) => n.tagName === "svg");
+      const titleNode = svg ? findFirst(svg, (n) => n.tagName === "title") : null;
+      const figcap = findFirst(card, (n) => n.tagName === "figcaption");
+      const details = findFirst(card, (n) => n.tagName === "details");
+      const summary = details ? findFirst(details, (n) => n.tagName === "summary") : null;
+      const tables = findAll(card, (n) => n.tagName === "table");
+      const textarea = findFirst(card, (n) => n.tagName === "textarea");
+      const posthocWrap = findFirst(card, (n) => n.className === "posthoc-wrap");
+      return {
+        moduleId: card.dataset.moduleId,
+        kind: card.dataset.moduleKind,
+        heading: h2 ? h2.textContent : "",
+        inferenceHidden: inf ? Boolean(inf.hidden) : null,
+        inferenceText: inf ? inf.textContent : "",
+        kpis,
+        hasSvg: Boolean(svg),
+        svgTitleId: titleNode ? titleNode.attrs.id : null,
+        svgTitleText: titleNode ? titleNode.textContent : null,
+        figcaption: figcap ? figcap.textContent : "",
+        detailsSummary: summary ? summary.textContent : "",
+        summaryTableRowCount: tables[0] ? findAll(tables[0], (n) => n.tagName === "tr").length : 0,
+        posthocVisible: posthocWrap ? !posthocWrap.hidden : false,
+        notesValue: textarea ? textarea.value : "",
+      };
+    });
+    const activeTab = tabs.find((t) => t.getAttribute("aria-selected") === "true");
+    return {
+      activeTabId: activeTab ? activeTab.id : null,
+      emptyHidden: Boolean(dashboardEmpty.hidden),
+      gridHidden: Boolean(dashboardGrid.hidden),
+      slotBadge: dashboardSlotBadge ? dashboardSlotBadge.textContent : "",
+      statModules: statModules ? statModules.textContent : "",
+      addAssocText: btnAddAssoc ? btnAddAssoc.textContent : "",
+      addAssocDisabled: btnAddAssoc ? Boolean(btnAddAssoc.disabled) : null,
+      addDistText: btnAddDist ? btnAddDist.textContent : "",
+      addDistDisabled: btnAddDist ? Boolean(btnAddDist.disabled) : null,
+      cards,
+    };
+  };
 
   const getTrendState = () => ({
     value: trendSelect.value,
@@ -1383,7 +1636,7 @@ function serializeTree(node) {
     })),
   });
 
-  const results = { steps: [] };
+  const results = { steps: [], dashboardRequests: dashboardStore.requests };
 
   for (const step of config.steps || []) {
     if (step.action === "snapshot_trend") {
@@ -1394,6 +1647,17 @@ function serializeTree(node) {
       await flush();
       await flush();
       results.steps.push({ name: step.name, trend: getTrendState() });
+    } else if (step.action === "select_assoc_mode") {
+      const modeMap = { grouped: modeGrouped, scatter: modeScatter, pca: modePca };
+      for (const [k, node] of Object.entries(modeMap)) {
+        if (node) node.checked = k === step.mode;
+      }
+      if (modeMap[step.mode]) {
+        modeMap[step.mode].dispatchEvent({ type: "change" });
+      }
+      await flush();
+      await flush();
+      results.steps.push({ name: step.name, dashboard: getDashboardSnapshot() });
     } else if (step.action === "select_trend") {
       trendSelect.value = step.value;
       trendSelect.dispatchEvent({ type: "change" });
@@ -1423,6 +1687,53 @@ function serializeTree(node) {
       btn.dispatchEvent({ type: "click" });
       await flush();
       await flush();
+    } else if (step.action === "select_dist_col") {
+      distColSelect.value = step.value;
+      distColSelect.dispatchEvent({ type: "change" });
+      await flush();
+      await flush();
+    } else if (step.action === "select_dist_mode") {
+      const targetBtn = step.mode === "ecdf" ? btnDistEcdf : btnDistHist;
+      if (targetBtn) targetBtn.dispatchEvent({ type: "click" });
+      await flush();
+      await flush();
+    } else if (step.action === "add_assoc_module") {
+      btnAddAssoc.dispatchEvent({ type: "click" });
+      await flush();
+      await flush();
+      results.steps.push({ name: step.name, dashboard: getDashboardSnapshot() });
+    } else if (step.action === "add_dist_module") {
+      btnAddDist.dispatchEvent({ type: "click" });
+      await flush();
+      await flush();
+      results.steps.push({ name: step.name, dashboard: getDashboardSnapshot() });
+    } else if (step.action === "edit_module_notes") {
+      const card = dashboardGrid.childNodes[step.index];
+      const ta = findFirst(card, (n) => n.tagName === "textarea");
+      ta.value = step.notes;
+      ta.dispatchEvent({ type: "change" });
+      await flush();
+      results.steps.push({ name: step.name, dashboard: getDashboardSnapshot() });
+    } else if (step.action === "click_module_action") {
+      const card = dashboardGrid.childNodes[step.index];
+      const btn = findFirst(
+        card,
+        (n) => n.tagName === "button" && n.textContent === step.label
+      );
+      btn.dispatchEvent({ type: "click" });
+      await flush();
+      await flush();
+      results.steps.push({
+        name: step.name,
+        dashboard: getDashboardSnapshot(),
+        trend: getTrendState(),
+      });
+    } else if (step.action === "click_clear_dashboard") {
+      btnDashClear.dispatchEvent({ type: "click" });
+      await flush();
+      results.steps.push({ name: step.name, dashboard: getDashboardSnapshot() });
+    } else if (step.action === "snapshot_dashboard") {
+      results.steps.push({ name: step.name, dashboard: getDashboardSnapshot() });
     }
   }
 
@@ -1435,7 +1746,12 @@ function serializeTree(node) {
 """
 
 
-def _run_node_frontend(routes: dict[str, Any], steps: list[dict[str, Any]]) -> dict[str, Any]:
+def _run_node_frontend(
+    routes: dict[str, Any],
+    steps: list[dict[str, Any]],
+    *,
+    enable_dashboard_api: bool = False,
+) -> dict[str, Any]:
     node_bin = shutil.which("node")
     if not node_bin:
         pytest.skip("Node.js not installed; skipping headless DOM/SVG harness")
@@ -1445,6 +1761,7 @@ def _run_node_frontend(routes: dict[str, Any], steps: list[dict[str, Any]]) -> d
             "appJsPath": str(STATIC_DIR / "app.js"),
             "routes": routes,
             "steps": steps,
+            "enableDashboardApi": enable_dashboard_api,
         }
     )
     proc = subprocess.run(
@@ -2007,3 +2324,210 @@ def test_dashboard_modules_crud_four_module_limit_and_sqlite_persistence(tmp_pat
         assert reset_body["workspace"]["dashboard_modules"] == []
     finally:
         mw2.close()
+
+
+def test_dashboard_tab_packages_assoc_and_distribution_modules_up_to_four() -> None:
+    """Headless DOM/SVG test verifying [00] Dashboard packaging, 4-cap, notes, and round-trip."""
+    mw = LabBoardMiddleware(":memory:")
+    try:
+        assert _dispatch_json_post(mw, "/api/datasets/demo", {})[0] == 201
+        ws_payload = json.loads(mw.dispatch("GET", "/api/workspace", {}).body.decode("utf-8"))
+
+        alpha_vis = json.loads(
+            mw.dispatch("GET", "/api/targets/site_alpha_mri/visibility?limit=1500", {}).body.decode(
+                "utf-8"
+            )
+        )
+        clin_vis = json.loads(
+            mw.dispatch("GET", "/api/targets/clinical_assay/visibility?limit=1500", {}).body.decode(
+                "utf-8"
+            )
+        )
+
+        # Fetch exact full-dataset /model payloads used by [A] and [B] across two datasets.
+        alpha_top_grp = alpha_vis["grouped_associations"][0]
+        alpha_grp_url = (
+            f"/api/targets/site_alpha_mri/model?mode=grouped"
+            f"&x={alpha_top_grp['group_col']}&y={alpha_top_grp['measure_col']}"
+        )
+        alpha_grp_model = json.loads(mw.dispatch("GET", alpha_grp_url, {}).body.decode("utf-8"))
+        alpha_pca_url = "/api/targets/site_alpha_mri/model?mode=pca"
+        alpha_pca_model = json.loads(mw.dispatch("GET", alpha_pca_url, {}).body.decode("utf-8"))
+        alpha_dist_col = alpha_vis["descriptor"]["measures"][0]["column_name"]
+        alpha_dist_url = f"/api/targets/site_alpha_mri/model?mode=distribution&x={alpha_dist_col}"
+        alpha_dist_model = json.loads(mw.dispatch("GET", alpha_dist_url, {}).body.decode("utf-8"))
+
+        clin_top_grp = clin_vis["grouped_associations"][0]
+        clin_grp_url = (
+            f"/api/targets/clinical_assay/model?mode=grouped"
+            f"&x={clin_top_grp['group_col']}&y={clin_top_grp['measure_col']}"
+        )
+        clin_grp_model = json.loads(mw.dispatch("GET", clin_grp_url, {}).body.decode("utf-8"))
+        clin_lod_url = "/api/targets/clinical_assay/model?mode=distribution&x=analyte_lod_ug_ml"
+        clin_lod_model = json.loads(mw.dispatch("GET", clin_lod_url, {}).body.decode("utf-8"))
+        clin_crp_url = "/api/targets/clinical_assay/model?mode=distribution&x=biomarker_crp_mg_l"
+        clin_crp_model = json.loads(mw.dispatch("GET", clin_crp_url, {}).body.decode("utf-8"))
+
+        routes = {
+            "/api/workspace": ws_payload,
+            "/api/targets/site_alpha_mri/visibility": alpha_vis,
+            "/api/targets/clinical_assay/visibility": clin_vis,
+            alpha_grp_url: alpha_grp_model,
+            alpha_pca_url: alpha_pca_model,
+            alpha_dist_url: alpha_dist_model,
+            clin_grp_url: clin_grp_model,
+            clin_lod_url: clin_lod_model,
+            clin_crp_url: clin_crp_model,
+        }
+
+        res = _run_node_frontend(
+            routes,
+            [
+                {"action": "snapshot_dashboard", "name": "initial_empty"},
+                # 1. Add [A] grouped association module from site_alpha_mri.
+                {"action": "add_assoc_module", "name": "after_m1_assoc"},
+                # Mutate [01] mode to PCA and verify M1 keeps its grouped snapshot intact!
+                {"action": "select_assoc_mode", "name": "after_mode_pca", "mode": "pca"},
+                # 2. Add [A] PCA module from site_alpha_mri.
+                {"action": "add_assoc_module", "name": "after_m2_pca"},
+                # Switch to clinical_assay (index 2 in demo study: alpha=0, beta=1, clinical=2).
+                {"action": "click_target", "name": "switch_clinical", "index": 2},
+                # 3. Add [B] Histogram module for <LOD censored attribute analyte_lod_ug_ml.
+                {"action": "select_dist_col", "value": "analyte_lod_ug_ml"},
+                {"action": "add_dist_module", "name": "after_m3_lod_hist"},
+                # 4. Add [B] ECDF module for biomarker_crp_mg_l -> hits 4/4 cap!
+                {"action": "select_dist_col", "value": "biomarker_crp_mg_l"},
+                {"action": "select_dist_mode", "mode": "ecdf"},
+                {"action": "add_dist_module", "name": "after_m4_ecdf_full"},
+                # Edit notes on Module 1.
+                {
+                    "action": "edit_module_notes",
+                    "name": "after_notes",
+                    "index": 0,
+                    "notes": "Confirmed site offset in grouped view.",
+                },
+                # Reorder Module 2 up to slot 0.
+                {
+                    "action": "click_module_action",
+                    "name": "after_move_up",
+                    "index": 1,
+                    "label": "Move Up",
+                },
+                # Remove slot 1 (formerly M1) -> drops to 3/4 and re-enables Add buttons.
+                {
+                    "action": "click_module_action",
+                    "name": "after_remove",
+                    "index": 1,
+                    "label": "Remove",
+                },
+                # Inspect [B] module (now slot 1: analyte_lod_ug_ml) back in [01].
+                {
+                    "action": "click_module_action",
+                    "name": "after_inspect",
+                    "index": 1,
+                    "label": "Inspect in [01]",
+                },
+                # Clear all dashboard modules.
+                {"action": "click_clear_dashboard", "name": "after_clear"},
+            ],
+            enable_dashboard_api=True,
+        )
+
+        by_name = {s["name"]: s for s in res["steps"]}
+
+        # Initial state: [00] DASHBOARD active and empty with 0/4 slots.
+        init_d = by_name["initial_empty"]["dashboard"]
+        assert init_d["activeTabId"] == "tab-dashboard"
+        assert init_d["emptyHidden"] is False
+        assert init_d["gridHidden"] is True
+        assert init_d["slotBadge"] == "0 / 4 MODULES"
+        assert init_d["addAssocText"] == "+ Add to Dashboard (0/4)"
+        assert init_d["addAssocDisabled"] is False
+
+        # M1 packaged [A] grouped view: inference notes strip + SVG + summary table.
+        d1 = by_name["after_m1_assoc"]["dashboard"]
+        assert d1["emptyHidden"] is True
+        assert d1["gridHidden"] is False
+        assert d1["slotBadge"] == "1 / 4 MODULES"
+        assert len(d1["cards"]) == 1
+        c1 = d1["cards"][0]
+        assert c1["kind"] == "pairwise_association"
+        assert c1["inferenceHidden"] is False
+        assert "Welch t" in c1["inferenceText"] or "ANOVA" in c1["inferenceText"]
+        assert c1["hasSvg"] is True
+        assert c1["detailsSummary"] == "View Accessible Association & Model Summary Table"
+        assert c1["summaryTableRowCount"] >= 3
+
+        # Switching [01] to PCA did NOT overwrite M1's grouped inference strip or chart.
+        d_after_pca = by_name["after_mode_pca"]["dashboard"]
+        assert d_after_pca["cards"][0]["svgTitleText"] == c1["svgTitleText"]
+
+        # 4 modules across 2 targets: 2 [A] + 2 [B], unique SVG title IDs, buttons disabled at cap.
+        d4 = by_name["after_m4_ecdf_full"]["dashboard"]
+        assert d4["slotBadge"] == "4 / 4 MODULES"
+        assert d4["statModules"] == "DASHBOARD: 4 / 4"
+        assert d4["addAssocText"] == "Dashboard Full (4/4)"
+        assert d4["addAssocDisabled"] is True
+        assert d4["addDistText"] == "Dashboard Full (4/4)"
+        assert d4["addDistDisabled"] is True
+        assert len(d4["cards"]) == 4
+
+        # Verify all 4 packaged SVG <title> IDs are non-null and unique across the dashboard!
+        title_ids = [c["svgTitleId"] for c in d4["cards"]]
+        assert all(title_ids)
+        assert len(title_ids) == len(set(title_ids))
+
+        # Verify M3 ([B] censored <LOD Histogram) packages 4 KPI boxes + histogram + summary table.
+        c3 = d4["cards"][2]
+        assert c3["kind"] == "attribute_distribution"
+        assert [k["label"] for k in c3["kpis"]] == [
+            "TOTAL ROWS",
+            "VALID NON-NULL",
+            "EXPLICIT ZERO (=0)",
+            "MISSING (NULL)",
+        ]
+        assert c3["kpis"][0]["value"] == "30"
+        assert "Censored" in c3["figcaption"]
+        assert c3["detailsSummary"] == "View Accessible Distribution & Integrity Summary Table"
+        assert c3["summaryTableRowCount"] >= 8
+
+        # Verify M4 ([B] ECDF for biomarker_crp with explicit zeros = 2 and NULL = 1).
+        c4 = d4["cards"][3]
+        assert c4["kind"] == "attribute_distribution"
+        assert c4["kpis"][2]["value"] == "2"  # EXPLICIT ZERO (=0)
+        assert c4["kpis"][3]["value"] == "1"  # MISSING (NULL)
+        assert "ECDF" in c4["figcaption"] or "Kaplan–Meier" in c4["figcaption"]
+
+        # Verify notes PATCH persisted on M1.
+        d_notes = by_name["after_notes"]["dashboard"]
+        assert d_notes["cards"][0]["notesValue"] == "Confirmed site offset in grouped view."
+        assert any(
+            req["method"] == "PATCH"
+            and req["body"].get("notes") == "Confirmed site offset in grouped view."
+            for req in res["dashboardRequests"]
+        )
+
+        # Verify Move Up swapped M2 into slot 0.
+        d_moved = by_name["after_move_up"]["dashboard"]
+        assert d_moved["cards"][0]["moduleId"] == d4["cards"][1]["moduleId"]
+        assert d_moved["cards"][0]["heading"].startswith("[M1]")
+
+        # Verify Remove drops back to 3/4 and re-enables Add buttons.
+        d_rem = by_name["after_remove"]["dashboard"]
+        assert d_rem["slotBadge"] == "3 / 4 MODULES"
+        assert d_rem["addAssocText"] == "+ Add to Dashboard (3/4)"
+        assert d_rem["addAssocDisabled"] is False
+        assert d_rem["addDistDisabled"] is False
+
+        # Verify Inspect in [01] switches active tab to tab-graphs.
+        d_insp = by_name["after_inspect"]["dashboard"]
+        assert d_insp["activeTabId"] == "tab-graphs"
+
+        # Verify Clear Dashboard empties all slots cleanly.
+        d_clr = by_name["after_clear"]["dashboard"]
+        assert d_clr["slotBadge"] == "0 / 4 MODULES"
+        assert d_clr["emptyHidden"] is False
+        assert d_clr["gridHidden"] is True
+        assert d_clr["cards"] == []
+    finally:
+        mw.close()
